@@ -1,0 +1,24 @@
+{
+  "name": "rikzo",
+  "version": "1.0.0",
+  "description": "",
+  "homepage": "https://github.com/adityabhardwaj2006/Rikzo#readme",
+  "bugs": {
+    "url": "https://github.com/adityabhardwaj2006/Rikzo/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/adityabhardwaj2006/Rikzo.git"
+  },
+  "license": "ISC",
+  "author": "Aditya Bhardwaj",
+  "type": "commonjs",
+  "main": "app.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "dependencies": {
+    "express": "^5.3.0",
+    "nodemon": "^3.1.14"
+  }
+}
