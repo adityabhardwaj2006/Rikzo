@@ -29,9 +29,10 @@ function getPermutations(riders){
 
 }
 
-function bestDropRoute(hub,riders){
-    if(!Array.isArray(riders)){
-        throw new TypeError("Riders must be an array")
+
+function bestDropRoute(hub, riders) {
+    if (!Array.isArray(riders)) {
+        throw new TypeError("Riders must be an array");
     }
 
     if (riders.length === 0) {
@@ -39,18 +40,22 @@ function bestDropRoute(hub,riders){
     }
 
     if (riders.length > MAX_RIDERS) {
-        throw new RangeError('At most four riders are supported');
+        throw new RangeError("At most four riders are supported");
     }
 
-    haversineKm(hub.lat,hub.lng,hub.lat,hub.lng,)
+    haversineKm(hub.lat, hub.lng, hub.lat, hub.lng);
 
-    //We will now calculate each rider direct distance
     const directDistances = new Map();
-    for(const rider of riders){
-        if (!rider || typeof rider !== 'object' ||
-            !rider.pickup || !rider.dropoff) {
+
+    for (const rider of riders) {
+        if (
+            !rider ||
+            typeof rider !== "object" ||
+            !rider.pickup ||
+            !rider.dropoff
+        ) {
             throw new TypeError(
-                'Each rider must contain pickup and dropoff coordinates'
+                "Each rider must contain pickup and dropoff coordinates"
             );
         }
 
@@ -63,96 +68,105 @@ function bestDropRoute(hub,riders){
 
         directDistances.set(rider, directDistance);
     }
-    const permutations = getPermutations(riders);
 
-    let bestOrder = null;
+    // Generate all possible pickup orders.
+    const pickupPermutations = getPermutations(riders);
+
+    let bestRoute = null;
     let bestDistance = Infinity;
 
-    for (const order of permutations) {
-        const inVehicleDistances = new Map(
-            riders.map(rider => [rider, 0])
-        );
+    // Try every pickup order.
+    for (const pickupOrder of pickupPermutations) {
 
-        const onboard = new Set();
-        let current = hub;
-        let totalDistance = 0;
+        // For this pickup order, try every drop-off order.
+        const dropPermutations = getPermutations(riders);
 
-        // Pick up riders in their original input order.
-        for (const rider of riders) {
-        //This is the distance from vehicle curr position to rider location
-            const legDistance = haversineKm(
-                current.lat,
-                current.lng,
-                rider.pickup.lat,
-                rider.pickup.lng
+        for (const dropOrder of dropPermutations) {
+            const inVehicleDistances = new Map(
+                riders.map(rider => [rider, 0])
             );
 
-            for (const passenger of onboard) {
-                inVehicleDistances.set(
-                    passenger,
-                    inVehicleDistances.get(passenger) + legDistance
+            const onboard = new Set();
+            let current = hub;
+            let totalDistance = 0;
+
+            // First, collect riders in the selected pickup order.
+            for (const rider of pickupOrder) {
+                const legDistance = haversineKm(
+                    current.lat,
+                    current.lng,
+                    rider.pickup.lat,
+                    rider.pickup.lng
                 );
+
+                for (const passenger of onboard) {
+                    inVehicleDistances.set(
+                        passenger,
+                        inVehicleDistances.get(passenger) + legDistance
+                    );
+                }
+
+                totalDistance += legDistance;
+                current = rider.pickup;
+                onboard.add(rider);
             }
 
-            totalDistance += legDistance;
-            current = rider.pickup;
-            onboard.add(rider);
-        }
-
-        // Drop off riders in the candidate order.
-        for (const rider of order) {
-            const legDistance = haversineKm(
-                current.lat,
-                current.lng,
-                rider.dropoff.lat,
-                rider.dropoff.lng
-            );
-
-            for (const passenger of onboard) {
-                inVehicleDistances.set(
-                    passenger,
-                    inVehicleDistances.get(passenger) + legDistance
+            // Next, drop riders in the selected drop-off order.
+            for (const rider of dropOrder) {
+                const legDistance = haversineKm(
+                    current.lat,
+                    current.lng,
+                    rider.dropoff.lat,
+                    rider.dropoff.lng
                 );
+
+                for (const passenger of onboard) {
+                    inVehicleDistances.set(
+                        passenger,
+                        inVehicleDistances.get(passenger) + legDistance
+                    );
+                }
+
+                totalDistance += legDistance;
+                current = rider.dropoff;
+                onboard.delete(rider);
             }
 
-            totalDistance += legDistance;
-            current = rider.dropoff;
-            onboard.delete(rider);
-        }
+            // Check every passenger's detour limit.
+            let legal = true;
 
-        // Reject the route if any passenger experiences too much detour.
-        let legal = true;
+            for (const rider of riders) {
+                const directDistance = directDistances.get(rider);
 
-        for (const rider of riders) {
-            const directDistance = directDistances.get(rider);
-            const maximumDistance =
-                DETOUR_FACTOR * directDistance +
-                DETOUR_ALLOWANCE_KM;
+                const maximumDistance =
+                    DETOUR_FACTOR * directDistance +
+                    DETOUR_ALLOWANCE_KM;
 
-            if (
-                inVehicleDistances.get(rider) >
-                maximumDistance + 1e-9
-            ) {
-                legal = false;
-                break;
+                if (
+                    inVehicleDistances.get(rider) >
+                    maximumDistance + 1e-9
+                ) {
+                    legal = false;
+                    break;
+                }
             }
-        }
 
-        if (legal && totalDistance < bestDistance) {
-            bestDistance = totalDistance;
-            bestOrder = order;
+            // Keep the shortest legal complete route.
+            if (legal && totalDistance < bestDistance) {
+                bestDistance = totalDistance;
+
+                bestRoute = {
+                    pickupOrder: [...pickupOrder],
+                    order: [...dropOrder],
+                    totalDistance
+                };
+            }
         }
     }
 
-    if(bestOrder==null){
-        return null;
-    }else{
-        return {
-            order : bestOrder,
-            totalDistance : bestDistance
-        }
-    }
+    return bestRoute;
 }
+
 
 function bestDropOrder(hub,riders){
     const result = bestDropRoute(hub,riders)

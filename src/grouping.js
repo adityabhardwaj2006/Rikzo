@@ -8,8 +8,8 @@ const {
 const { bestDropRoute } = require("./route-order.js");
 
 // Compatibility thresholds (provisional).
-const MAX_BEARING_DIFFERENCE_DEG = 45;
-const MAX_DESTINATION_SPREAD_KM = 1;
+const MAX_BEARING_DIFFERENCE_DEG = 75;
+const MAX_DESTINATION_SPREAD_KM = 2;
 const TINY_TRIP_DISTANCE_KM = 0.05;
 
 function pairCompatible(a, b) {
@@ -76,6 +76,7 @@ function groupCompatible(riders) {
     return true;
 }
 
+
 function formGroup(pool, now, cfg) {
     if (!Array.isArray(pool)) {
         throw new TypeError("Pool must be an array");
@@ -92,102 +93,106 @@ function formGroup(pool, now, cfg) {
         throw new TypeError("Invalid grouping configuration");
     }
 
-    // Only consider requests that have already arrived.
-    const eligible = pool.filter(
-        rider => rider.requestedAt <= now
-    );
+    const sorted = pool
+        .filter(rider => rider.requestedAt <= now)
+        .sort((a, b) => a.requestedAt - b.requestedAt);
 
-    // Not enough requests to form a group.
-    if (eligible.length < cfg.minGroupSize) {
+    if (sorted.length < cfg.minGroupSize) {
         return null;
     }
 
-    // Oldest request becomes the seed.
-    const sorted = [...eligible].sort(
-        (a, b) => a.requestedAt - b.requestedAt
-    );
+    let bestGroup = null;
+    let bestRouteDistance = Infinity;
 
-    const seed = sorted[0];
-
-    if (seed.passengers > cfg.capacity) {
-        return null;
-    }
-
-    let group = [seed];
-    let occupiedSeats = seed.passengers;
-
-    // The seed must have a legal route.
-    let currentRoute = bestDropRoute(cfg.hub, group);
-
-    if (currentRoute === null) {
-        return null;
-    }
-
-    // Keep trying to add the cheapest valid candidate.
-    while (true) {
-        let bestCandidate = null;
-        let bestCandidateRoute = null;
-        let smallestExtraDistance = Infinity;
-
-        for (const candidate of sorted) {
-            if (group.includes(candidate)) {
-                continue;
-            }
-
-            // Capacity check uses passenger count, not rider count.
-            if (
-                occupiedSeats + candidate.passengers >
-                cfg.capacity
-            ) {
-                continue;
-            }
-
-            const proposedGroup = [...group, candidate];
-
-            // Candidate must be compatible with every group member.
-            if (!groupCompatible(proposedGroup)) {
-                continue; 
-            }
-
-            // The combined route must satisfy everyone's detour limit.
-            const proposedRoute = bestDropRoute(
-                cfg.hub,
-                proposedGroup
-            );
-
-            if (proposedRoute === null) {
-                continue;
-            }
-
-            const extraDistance =
-                proposedRoute.totalDistance -
-                currentRoute.totalDistance;
-
-            if (extraDistance < smallestExtraDistance) {
-                smallestExtraDistance = extraDistance;
-                bestCandidate = candidate;
-                bestCandidateRoute = proposedRoute;
-            }
+    // Try every rider as the starting seed.
+    for (const seed of sorted) {
+        if (seed.passengers > cfg.capacity) {
+            continue;
         }
 
-        // No valid candidate remains.
-        if (bestCandidate === null) {
-            break;
+        let group = [seed];
+        let occupiedSeats = seed.passengers;
+
+        let currentRoute = bestDropRoute(cfg.hub, group);
+
+        if (currentRoute === null) {
+            continue;
         }
 
-        // Add the candidate with the least extra travel.
-        group.push(bestCandidate);
-        occupiedSeats += bestCandidate.passengers;
-        currentRoute = bestCandidateRoute;
+        // Keep adding the best compatible candidate.
+        while (true) {
+            let bestCandidate = null;
+            let bestCandidateRoute = null;
+            let smallestExtraDistance = Infinity;
+
+            for (const candidate of sorted) {
+                if (group.includes(candidate)) {
+                    continue;
+                }
+
+                if (
+                    occupiedSeats + candidate.passengers >
+                    cfg.capacity
+                ) {
+                    continue;
+                }
+
+                const proposedGroup = [...group, candidate];
+
+                if (!groupCompatible(proposedGroup)) {
+                    continue;
+                }
+
+                const proposedRoute = bestDropRoute(
+                    cfg.hub,
+                    proposedGroup
+                );
+
+                if (proposedRoute === null) {
+                    continue;
+                }
+
+                const extraDistance =
+                    proposedRoute.totalDistance -
+                    currentRoute.totalDistance;
+
+                if (extraDistance < smallestExtraDistance) {
+                    smallestExtraDistance = extraDistance;
+                    bestCandidate = candidate;
+                    bestCandidateRoute = proposedRoute;
+                }
+            }
+
+            if (bestCandidate === null) {
+                break;
+            }
+
+            group.push(bestCandidate);
+            occupiedSeats += bestCandidate.passengers;
+            currentRoute = bestCandidateRoute;
+        }
+
+        // Compare this completed group with the best one so far.
+        if (group.length < cfg.minGroupSize) {
+            continue;
+        }
+
+        if (
+            bestGroup === null ||
+            group.length > bestGroup.length ||
+            (
+                group.length === bestGroup.length &&
+                currentRoute.totalDistance < bestRouteDistance
+            )
+        ) {
+            bestGroup = group;
+            bestRouteDistance = currentRoute.totalDistance;
+        }
     }
 
-    // A group smaller than the required minimum is not returned.
-    if (group.length < cfg.minGroupSize) {
-        return null;
-    }
-
-    return group;
+    return bestGroup;
 }
+
 
 const MS_PER_MINUTE = 60 * 1000;
 
@@ -402,12 +407,81 @@ function exactBestPartition(pool, now, cfg) {
 }
 
 
+
+
+function decideFillPolicy(group, elapsedHoldSec, cfg) {
+    if (!Array.isArray(group)) {
+        throw new TypeError("Group must be an array");
+    }
+
+    if (
+        !cfg ||
+        !Number.isInteger(cfg.capacity) ||
+        !Number.isInteger(cfg.minGroupSize) ||
+        !Number.isInteger(cfg.minSmallerGroup) ||
+        !Number.isFinite(cfg.holdMaxSec) ||
+        cfg.capacity < 1 ||
+        cfg.minGroupSize < 1 ||
+        cfg.minSmallerGroup < 1 ||
+        cfg.minSmallerGroup > cfg.minGroupSize ||
+        cfg.holdMaxSec < 0 ||
+        !["solo", "cancel"].includes(cfg.fallbackPolicy)
+    ) {
+        throw new TypeError("Invalid fill policy configuration");
+    }
+
+    if (!Number.isFinite(elapsedHoldSec) || elapsedHoldSec < 0) {
+        throw new TypeError("Invalid elapsed hold time");
+    }
+
+    if (group.length === 0) {
+        return { action: "wait" };
+    }
+
+    const totalPassengers = group.reduce(
+        (total, rider) => total + rider.passengers,
+        0
+    );
+
+
+    // Reject groups that exceed vehicle capacity.
+    if (totalPassengers > cfg.capacity) {
+        throw new RangeError("Group exceeds vehicle capacity");
+    }
+
+    // Rule 1: Dispatch immediately when exactly full.
+    if (totalPassengers === cfg.capacity) {
+        return { action: "dispatch", mode: "full" };
+    }
+
+    // Rule 2: Keep waiting while the hold window is active.
+    if (elapsedHoldSec < cfg.holdMaxSec) {
+        return { action: "wait" };
+    }
+
+    // Rule 3: Normal pooled dispatch.
+    if (group.length >= cfg.minGroupSize) {
+        return { action: "dispatch", mode: "normal" };
+    }
+
+    // Rule 4: Smaller pooled dispatch.
+    if (group.length >= cfg.minSmallerGroup) {
+        return { action: "dispatch", mode: "smaller" };
+    }
+
+    // Rule 5: Fallback.
+    if (cfg.fallbackPolicy === "solo") {
+        return { action: "solo_fallback" };
+    }
+
+    return { action: "cancel" };
+}
+
 module.exports = {
     pairCompatible,
     groupCompatible,
     formGroup,
     groupScore,
-    exactBestPartition
+    exactBestPartition,
+    decideFillPolicy
 };
-
-

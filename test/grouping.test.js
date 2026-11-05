@@ -7,7 +7,8 @@ const {
     groupCompatible,
     formGroup,
     groupScore,
-    exactBestPartition
+    exactBestPartition,
+    decideFillPolicy
 } = require("../src/grouping.js");
  
 // Helper to create a ride request from pickup and drop-off coordinates.
@@ -97,7 +98,7 @@ test("rejects riders whose destinations are too far apart", () => {
     const b = makeRider(
         "B",
         [28.6100, 77.2000],
-        [28.6200, 77.2200]
+        [28.6200, 77.2300]
     );
 
     assert.equal(pairCompatible(a, b), false);
@@ -384,4 +385,100 @@ test("keeps riders unassigned when no valid group can be formed and assigned whe
     assert.equal(result2.groups[0].length, 2);
     assert.equal(result2.unassigned.length, 0);
 
+});
+
+
+
+
+
+
+//Test for decideFillPolicy
+
+const cfg2 = {
+    capacity: 4,
+    minGroupSize: 3,
+    minSmallerGroup: 2,
+    holdMaxSec: 120,
+    fallbackPolicy: "solo"
+};
+
+const rider = (passengers) => ({ passengers });
+
+test("dispatches immediately when vehicle is full", () => {
+    const result = decideFillPolicy(
+        [rider(2), rider(2)],
+        20,
+        cfg2
+    );
+
+    assert.deepEqual(result, {
+        action: "dispatch",
+        mode: "full"
+    });
+});
+
+test("waits while hold window has not expired", () => {
+    const result = decideFillPolicy(
+        [rider(1), rider(1)],
+        60,
+        cfg2
+    );
+
+    assert.deepEqual(result, { action: "wait" });
+});
+
+test("dispatches normal group after hold expires", () => {
+    const result = decideFillPolicy(
+        [rider(1), rider(1), rider(1)],
+        120,
+        cfg2
+    );
+
+    assert.deepEqual(result, {
+        action: "dispatch",
+        mode: "normal"
+    });
+});
+
+test("dispatches smaller group after hold expires", () => {
+    const result = decideFillPolicy(
+        [rider(1), rider(1)],
+        120,
+        cfg2
+    );
+
+    assert.deepEqual(result, {
+        action: "dispatch",
+        mode: "smaller"
+    });
+});
+
+test("uses solo fallback when minimum group size is not reached", () => {
+    const result = decideFillPolicy(
+        [rider(1)],
+        120,
+        cfg2
+    );
+
+    assert.deepEqual(result, { action: "solo_fallback" });
+});
+
+test("uses cancellation fallback when configured", () => {
+    const result = decideFillPolicy(
+        [rider(1)],
+        120,
+        { ...cfg2, fallbackPolicy: "cancel" }
+    );
+
+    assert.deepEqual(result, { action: "cancel" });
+});
+test("rejects groups exceeding vehicle capacity", () => {
+    assert.throws(
+        () => decideFillPolicy(
+            [rider(2), rider(3)],
+            120,
+            cfg2
+        ),
+        RangeError
+    );
 });
