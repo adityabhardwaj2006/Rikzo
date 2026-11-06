@@ -16,6 +16,12 @@ function calculateMetrics(result, cfg) {
 }
 
     const groups = result.dispatchedGroups;
+    const groupSizeDistribution = {
+        1: 0,
+        2: 0,
+        3: 0,
+        4: 0
+    };
     
 
     let totalPassengers = 0;
@@ -37,10 +43,16 @@ function calculateMetrics(result, cfg) {
             throw new TypeError("Invalid group route");
         }
         const riders = group.riders;
-
+        
         if (!Array.isArray(riders) || riders.length === 0) {
             throw new TypeError("Invalid dispatched group");
         }
+        const groupSize = riders.length;
+
+        if (groupSizeDistribution[groupSize] !== undefined) {
+            groupSizeDistribution[groupSize]++;
+        }
+
 
         if (!Number.isFinite(group.dispatchedAt)) {
             throw new TypeError("Invalid dispatch time");
@@ -161,34 +173,74 @@ function calculateMetrics(result, cfg) {
     const soloFallbackCount = result.soloRiders.length;
     const cancellationCount = result.cancelledRiders.length;
 
+
+
     return {
-        fillRate: totalSeats > 0
-            ? totalPassengers / totalSeats
-            : 0,
+    fillRate: totalSeats > 0
+        ? totalPassengers / totalSeats
+        : 0,
 
-        averageWaitMinutes,
+    averageWaitMinutes,
+    p95WaitMinutes,
 
-        p95WaitMinutes,
+    averageGroupSize: groups.length > 0
+        ? totalGroupSize / groups.length
+        : 0,
 
-        averageGroupSize: groups.length > 0
-            ? totalGroupSize / groups.length
-            : 0,
+    averageDetourKm: riderCount > 0
+        ? totalDetourKm / riderCount
+        : 0,
 
-        averageDetourKm: riderCount > 0
-            ? totalDetourKm / riderCount
-            : 0,
+    averageDetourRatio: riderCount > 0
+        ? totalDetourRatio / riderCount
+        : 0,
 
-        averageDetourRatio: riderCount > 0
-            ? totalDetourRatio / riderCount
-            : 0,
+    dispatchedGroups: groups.length,
+    dispatchedRiders: dispatchedRiderCount,
+    soloFallbackCount,
+    cancellationCount,
 
-        dispatchedGroups: groups.length,
-        dispatchedRiders: dispatchedRiderCount,
-        soloFallbackCount,
-        cancellationCount
-    };
+    // Add this:
+    groupSizeDistribution
+};
 }
 
+
+
+
+function percentile(values, p) {
+
+    if (!Array.isArray(values)) {
+        throw new TypeError("values must be an array");
+    }
+
+    if (!Number.isFinite(p) || p < 0 || p > 100) {
+        throw new RangeError("percentile must be between 0 and 100");
+    }
+
+    if (values.length === 0) {
+        return 0;
+    }
+
+    if (!values.every(Number.isFinite)) {
+        throw new TypeError("All values must be finite numbers");
+    }
+
+    // Sort a copy so the original array remains unchanged.
+    const sorted = [...values].sort((a, b) => a - b);
+
+    // Calculate the nearest rank.
+    const rank = Math.max(
+        1,
+        Math.ceil((p / 100) * sorted.length)
+    );
+
+    // Convert one-based rank to zero-based array index.
+    return sorted[rank - 1];
+}
+
+
 module.exports = {
-    calculateMetrics
+    calculateMetrics,
+    percentile
 };

@@ -9,15 +9,15 @@ const HUB = {
 const DURATION_MS = 60 * 60 * 1000;
 const STEP_MS = 1000;
 
-const ARRIVAL_RATE_PER_MINUTE = 5;
+const ARRIVAL_RATE_PER_MINUTE = 8;
 const SEED = 42;
 
 const cfg = {
     hub: HUB,
     capacity: 4,
-    minGroupSize: 2,
-    minSmallerGroup: 2,
-    holdMaxSec: 180,
+    minGroupSize: 3,
+    minSmallerGroup: 3,
+    holdMaxSec: 420,
     fallbackPolicy: "solo"
 };
 
@@ -28,7 +28,7 @@ function main() {
         arrivalRatePerMinute: ARRIVAL_RATE_PER_MINUTE, 
         seed: SEED,
         anchor: HUB,
-        startTimeMs: 0
+        startTimeMs: 0,
     });
 
     const result = runSimulation({
@@ -59,6 +59,13 @@ function main() {
     console.log("Average detour ratio:", metrics.averageDetourRatio.toFixed(2));
     console.log("Solo fallbacks:", metrics.soloFallbackCount);
     console.log("Cancellations:", metrics.cancellationCount);
+
+
+    console.log("\n========== GROUP SIZE DISTRIBUTION ==========");
+    console.log("Groups of 1:", metrics.groupSizeDistribution[1]);
+    console.log("Groups of 2:", metrics.groupSizeDistribution[2]);
+    console.log("Groups of 3:", metrics.groupSizeDistribution[3]);
+    console.log("Groups of 4:", metrics.groupSizeDistribution[4]);
 }
 
 main();

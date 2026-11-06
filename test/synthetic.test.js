@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { haversineKm } = require('../src/geo');
 
-const { generateRequests } = require('../src/synthetic');
+const { generateRequests,makeDrivers} = require('../src/synthetic');
 
 const options = {
     count: 5,
@@ -125,3 +125,27 @@ test('drop-offs respect configured trip distances', () => {
         );
     }
 });
+
+
+//Making the drivers
+const drivers = makeDrivers({
+    n: 5,
+    seed: 42,
+    center: {
+        lat: 28.6139,
+        lng: 77.2090
+    },
+    radiusKm: 5,
+    hotspots: [
+        {
+            center: {
+                lat: 28.6145,
+                lng: 77.2100
+            },
+            radiusKm: 0.5,
+            weight: 3
+        }
+    ]
+});
+
+console.log(drivers);

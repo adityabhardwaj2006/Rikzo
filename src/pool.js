@@ -32,7 +32,7 @@ function getDepartureDecision({
     capacity,
     firstPassengerAtMs,
     nowMs,
-    maxWaitMs = 4 * 60 * 1000
+    maxWaitMs = 6 * 60 * 1000
 }) {
     if (!Array.isArray(requests)) {
         throw new TypeError('requests must be an array');
