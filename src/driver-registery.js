@@ -62,7 +62,7 @@ function createDriverRegistry() {
         }
 
         const storedDriver = copyDriver(driver);
-
+ 
         drivers.set(driver.id, storedDriver);
 
         return copyDriver(storedDriver);
@@ -74,7 +74,7 @@ function createDriverRegistry() {
 
         return driver ? copyDriver(driver) : undefined;
     }
-
+  
     // 3. Remove a driver.
     function remove(id) {
         return drivers.delete(id);

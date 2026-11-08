@@ -57,6 +57,65 @@ function bruteForceNearby(registry, lat, lng, radiusKm) {
     return nearbyDrivers;
 }
 
+ 
+
+function h3Nearby(registry, h3Index, lat, lng, radiusKm) {
+    if (!registry || !h3Index) {
+        throw new TypeError("Invalid search dependencies");
+    }
+
+    if (!Number.isFinite(radiusKm) || radiusKm < 0) {
+        throw new RangeError("Invalid search radius");
+    }
+
+    // Step 1: Get candidate driver IDs from H3.
+    const candidateIds = h3Index.candidateIds(
+        lat,
+        lng,
+        radiusKm
+    );
+
+    const nearbyDrivers = [];
+
+    // Step 2: Retrieve each driver from the registry.
+    for (const id of candidateIds) {
+        const driver = registry.get(id);
+
+        if (!driver) continue;
+
+        // Step 3: Only consider available drivers.
+        if (driver.status !== "available") continue;
+
+        // Step 4: Calculate exact GPS distance.
+        const distanceKm = haversineKm(
+            lat,
+            lng,
+            driver.lat,
+            driver.lng
+        );
+
+        // Step 5: Keep only drivers inside the radius.
+        if (distanceKm <= radiusKm) {
+            nearbyDrivers.push({
+                id: driver.id,
+                distanceKm
+            });
+        }
+    }
+
+    // Step 6: Sort nearest first.
+    nearbyDrivers.sort((a, b) => {
+        if (a.distanceKm !== b.distanceKm) {
+            return a.distanceKm - b.distanceKm;
+        }
+
+        return a.id.localeCompare(b.id);
+    });
+
+    return nearbyDrivers;
+}
+
 module.exports = {
-    bruteForceNearby
+    bruteForceNearby,
+    h3Nearby
 };
