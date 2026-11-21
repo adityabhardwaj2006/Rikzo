@@ -53,6 +53,8 @@ function isValidRequest(request) {
 
 
 function isEligible(driver, group, now, cfg) {
+
+    
     if (!driver || typeof driver !== "object") {
         throw new TypeError("Invalid driver");
     }
@@ -68,6 +70,16 @@ function isEligible(driver, group, now, cfg) {
         cfg.maxHeartbeatAgeMs < 0
     ) {
         throw new TypeError("Invalid eligibility configuration");
+    }
+
+    if (
+        cfg.excludedDriverIds &&
+        cfg.excludedDriverIds.has(driver.id)
+    ) {
+        return {
+            ok: false,
+            reason: "excluded"
+        };
     }
 
     const cooldownMs = cfg.cooldownMs ?? 0;

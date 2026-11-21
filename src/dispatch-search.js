@@ -139,15 +139,15 @@ function searchWithExpansion(registry, h3Index, group, hub, now, cfg) {
     });
 
         return {
-        drivers: eligibleDrivers,
-        radiusUsedKm,
-        cellsVisited: visitedCells.size,
-        rawScanned,
-        eligible: eligibleDrivers.length,
-        rejectedBy,
-        foundEnough:
-            eligibleDrivers.length >= cfg.minEligibleDrivers
-    };
+            drivers: eligibleDrivers,
+            radiusUsedKm,
+            cellsVisited: visitedCells.size,
+            rawScanned,
+            eligible: eligibleDrivers.length,
+            rejectedBy,
+            foundEnough:
+                eligibleDrivers.length >= cfg.minEligibleDrivers
+        };
 }
 
 module.exports = {
