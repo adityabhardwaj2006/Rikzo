@@ -144,6 +144,8 @@ test("returns dispatch diagnostics", () => {
     assert.equal(result.diagnostics.ranked, 3);
 
     assert.ok(result.diagnostics.radiusUsedKm > 0);
+    assert.ok(Number.isSafeInteger(result.diagnostics.cellsVisited));
+    assert.ok(result.diagnostics.cellsVisited >= 0);
     assert.ok(result.diagnostics.cellsVisited > 0);
     assert.ok(result.diagnostics.rawScanned > 0);
 });

@@ -399,7 +399,7 @@ const cfg2 = {
     minGroupSize: 3,
     minSmallerGroup: 2,
     holdMaxSec: 120,
-    fallbackPolicy: "solo"
+    fallbackPolicy: "cancel"
 };
 
 const rider = (passengers) => ({ passengers });
@@ -440,27 +440,22 @@ test("dispatches normal group after hold expires", () => {
     });
 });
 
-test("dispatches smaller group after hold expires", () => {
+test("cancels a group smaller than three passengers after hold expires", () => {
     const result = decideFillPolicy(
         [rider(1), rider(1)],
         120,
         cfg2
     );
-
-    assert.deepEqual(result, {
-        action: "dispatch",
-        mode: "smaller"
-    });
+    assert.deepEqual(result, { action: "cancel" });
 });
 
-test("uses solo fallback when minimum group size is not reached", () => {
+test("cancels solo riders instead of dispatching them", () => {
     const result = decideFillPolicy(
         [rider(1)],
         120,
         cfg2
     );
-
-    assert.deepEqual(result, { action: "solo_fallback" });
+    assert.deepEqual(result, { action: "cancel" });
 });
 
 test("uses cancellation fallback when configured", () => {

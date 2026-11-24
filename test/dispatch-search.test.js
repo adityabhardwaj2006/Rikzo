@@ -5,6 +5,8 @@ const assert = require("node:assert/strict");
 const { createDriverRegistry } = require("../src/driver-registery.js");
 const { H3DriverIndex } = require("../src/h3-driver-index.js");
 const { searchWithExpansion } = require("../src/dispatch-search.js");
+const { bruteForceNearby } = require("../src/candidate-search.js");
+const { isEligible } = require("../src/eligibility.js");
 
 const NOW = 1000000;
 
@@ -129,6 +131,36 @@ test("does not count a driver again at larger radii", () => {
     assert.equal(result.eligible, 1);
 });
 
+test("tracks the largest searched disk across radius expansions", () => {
+    const registry = createDriverRegistry();
+    const cellCounts = [7, 19, 37];
+    let searchCount = 0;
+    const h3Index = {
+        candidateSearch() {
+            return {
+                cellCount: cellCounts[searchCount++],
+                candidateIds: []
+            };
+        }
+    };
+    const result = searchWithExpansion(
+        registry,
+        h3Index,
+        makeGroup(),
+        HUB,
+        NOW,
+        makeConfig({
+            radiiKm: [1, 2, 4],
+            minEligibleDrivers: 1
+        })
+    );
+
+    assert.equal(searchCount, cellCounts.length);
+    assert.equal(result.cellsVisited, 37);
+    assert.ok(Number.isSafeInteger(result.cellsVisited));
+    assert.ok(result.cellsVisited >= 0);
+});
+
 // 6. Counts different rejection reasons.
 test("counts driver rejection reasons correctly", () => {
     const result = runSearch([
@@ -163,6 +195,43 @@ test("returns eligible drivers sorted by distance", () => {
 
     assert.equal(result.drivers[0].id, "D1");
     assert.equal(result.drivers[1].id, "D2");
+});
+
+test("H3 expansion selects the same nearest eligible driver as brute force", () => {
+    const drivers = [
+        makeDriver("D4", 0.02),
+        makeDriver("D2", 0.003),
+        makeDriver("D1", 0.001),
+        makeDriver("D3", 0.011)
+    ];
+    const { registry, h3Index } = setup(drivers);
+    const group = makeGroup();
+    const cfg = makeConfig({ minEligibleDrivers: 1 });
+    const h3Result = searchWithExpansion(
+        registry,
+        h3Index,
+        group,
+        HUB,
+        NOW,
+        cfg
+    );
+    const bruteForceResult = bruteForceNearby(
+        registry,
+        HUB.lat,
+        HUB.lng,
+        cfg.radiiKm[cfg.radiiKm.length - 1]
+    ).filter(candidate => isEligible(
+        registry.get(candidate.id),
+        group,
+        NOW,
+        cfg
+    ).ok);
+
+    assert.equal(h3Result.drivers[0].id, bruteForceResult[0].id);
+    assert.equal(
+        new Set(h3Result.drivers.map(driver => driver.id)).size,
+        h3Result.drivers.length
+    );
 });
 
 // 8. Rejects an empty radius ladder.

@@ -82,7 +82,7 @@ function generateRequests({
             dropoff,
             requestedAt: startTimeMs +
                 int(random, 0, durationMs),
-            passengers: int(random, 1, 3)
+            passengers: int(random, 1, 2)
         });
     }
 

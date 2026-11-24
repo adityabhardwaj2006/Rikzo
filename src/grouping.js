@@ -12,6 +12,22 @@ const MAX_BEARING_DIFFERENCE_DEG = 75;
 const MAX_DESTINATION_SPREAD_KM = 2;
 const TINY_TRIP_DISTANCE_KM = 0.05;
 
+
+function getPassengerCount(group) {
+    return group.reduce(
+        (total, rider) => total + rider.passengers,
+        0
+    );
+}
+
+function getMinimumGroupSize(cfg) {
+    return cfg?.minGroupPassengers ?? cfg?.minGroupSize;
+}
+
+function getMinimumSmallerGroup(cfg) {
+    return cfg?.minSmallerGroup ?? cfg?.minGroupPassengers ?? cfg?.minGroupSize ?? 3;
+}
+
 function pairCompatible(a, b) {
     const distanceA = haversineKm(
         a.pickup.lat,
@@ -82,13 +98,15 @@ function formGroup(pool, now, cfg) {
         throw new TypeError("Pool must be an array");
     }
 
+    const minGroupSize = getMinimumGroupSize(cfg);
+
     if (
         !cfg ||
         !cfg.hub ||
-        !Number.isInteger(cfg.minGroupSize) ||
+        !Number.isInteger(minGroupSize) ||
         !Number.isInteger(cfg.capacity) ||
-        cfg.minGroupSize < 1 ||
-        cfg.capacity < 1
+        minGroupSize < 1 ||
+        cfg.capacity < minGroupSize
     ) {
         throw new TypeError("Invalid grouping configuration");
     }
@@ -97,9 +115,6 @@ function formGroup(pool, now, cfg) {
         .filter(rider => rider.requestedAt <= now)
         .sort((a, b) => a.requestedAt - b.requestedAt);
 
-    if (sorted.length < cfg.minGroupSize) {
-        return null;
-    }
 
     let bestGroup = null;
     let bestRouteDistance = Infinity;
@@ -173,15 +188,21 @@ function formGroup(pool, now, cfg) {
         }
 
         // Compare this completed group with the best one so far.
-        if (group.length < cfg.minGroupSize) {
+        const totalPassengers = getPassengerCount(group);
+
+        if (totalPassengers < minGroupSize) {
             continue;
         }
 
+        const bestPassengerCount = bestGroup
+            ? getPassengerCount(bestGroup)
+            : 0;
+
         if (
             bestGroup === null ||
-            group.length > bestGroup.length ||
+            totalPassengers > bestPassengerCount ||
             (
-                group.length === bestGroup.length &&
+                totalPassengers === bestPassengerCount &&
                 currentRoute.totalDistance < bestRouteDistance
             )
         ) {
@@ -277,10 +298,12 @@ function exactBestPartition(pool, now, cfg) {
         throw new RangeError("Exact partition supports at most 10 riders");
     }
 
+    const minGroupSize = getMinimumGroupSize(cfg);
+
     if (!Number.isFinite(now) || !cfg || !cfg.hub ||
-        !Number.isInteger(cfg.minGroupSize) ||
+        !Number.isInteger(minGroupSize) ||
         !Number.isInteger(cfg.capacity) ||
-        cfg.minGroupSize < 1 ||
+        minGroupSize < 1 ||
         cfg.capacity < 1) {
         throw new TypeError("Invalid partition configuration");
     }
@@ -339,15 +362,13 @@ function exactBestPartition(pool, now, cfg) {
             const candidateGroup = [first, ...subset];
 
             // Check minimum group size.
-            if (candidateGroup.length < cfg.minGroupSize) {
+            const seats = getPassengerCount(candidateGroup);
+
+            if (seats < minGroupSize) {
                 continue;
             }
 
-            // Check passenger capacity.
-            const seats = candidateGroup.reduce(
-                (total, rider) => total + rider.passengers,
-                0
-            );
+
 
             if (seats > cfg.capacity) {
                 continue;
@@ -408,24 +429,20 @@ function exactBestPartition(pool, now, cfg) {
 
 
 
-
 function decideFillPolicy(group, elapsedHoldSec, cfg) {
     if (!Array.isArray(group)) {
         throw new TypeError("Group must be an array");
     }
 
+    const minGroupSize = getMinimumGroupSize(cfg);
     if (
         !cfg ||
         !Number.isInteger(cfg.capacity) ||
-        !Number.isInteger(cfg.minGroupSize) ||
-        !Number.isInteger(cfg.minSmallerGroup) ||
+        !Number.isInteger(minGroupSize) ||
         !Number.isFinite(cfg.holdMaxSec) ||
-        cfg.capacity < 1 ||
-        cfg.minGroupSize < 1 ||
-        cfg.minSmallerGroup < 1 ||
-        cfg.minSmallerGroup > cfg.minGroupSize ||
-        cfg.holdMaxSec < 0 ||
-        !["solo", "cancel"].includes(cfg.fallbackPolicy)
+        minGroupSize < 1 ||
+        cfg.capacity < minGroupSize ||
+        cfg.holdMaxSec < 0
     ) {
         throw new TypeError("Invalid fill policy configuration");
     }
@@ -438,40 +455,39 @@ function decideFillPolicy(group, elapsedHoldSec, cfg) {
         return { action: "wait" };
     }
 
-    const totalPassengers = group.reduce(
-        (total, rider) => total + rider.passengers,
-        0
-    );
+    const totalPassengers = getPassengerCount(group);
 
+    if (
+        !Number.isInteger(totalPassengers) ||
+        group.some(rider =>
+            !Number.isInteger(rider.passengers) ||
+            rider.passengers < 1
+        )
+    ) {
+        throw new TypeError("Invalid passenger count");
+    }
 
-    // Reject groups that exceed vehicle capacity.
     if (totalPassengers > cfg.capacity) {
         throw new RangeError("Group exceeds vehicle capacity");
     }
 
-    // Rule 1: Dispatch immediately when exactly full.
+    // Full vehicle: dispatch immediately.
     if (totalPassengers === cfg.capacity) {
         return { action: "dispatch", mode: "full" };
     }
 
-    // Rule 2: Keep waiting while the hold window is active.
-    if (elapsedHoldSec < cfg.holdMaxSec) {
-        return { action: "wait" };
-    }
+    // Only 3 or 4 passengers can be dispatched.
+    if (totalPassengers >= 3) {
+        if (elapsedHoldSec < cfg.holdMaxSec) {
+            return { action: "wait" };
+        }
 
-    // Rule 3: Normal pooled dispatch.
-    if (group.length >= cfg.minGroupSize) {
         return { action: "dispatch", mode: "normal" };
     }
 
-    // Rule 4: Smaller pooled dispatch.
-    if (group.length >= cfg.minSmallerGroup) {
-        return { action: "dispatch", mode: "smaller" };
-    }
-
-    // Rule 5: Fallback.
-    if (cfg.fallbackPolicy === "solo") {
-        return { action: "solo_fallback" };
+    // Below 3 passengers: wait for more bookings.
+    if (elapsedHoldSec < cfg.holdMaxSec) {
+        return { action: "wait" };
     }
 
     return { action: "cancel" };

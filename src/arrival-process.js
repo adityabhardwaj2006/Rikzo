@@ -87,7 +87,7 @@ function generatePoissonRequests({
     // Replace uniform timestamps with Poisson arrival times.
     return requests.map((request, index) => ({
         ...request,
-        requestedAt: arrivalTimes[index]
+        requestedAt: Math.floor(arrivalTimes[index])
     }));
 }
 

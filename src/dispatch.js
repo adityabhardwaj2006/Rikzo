@@ -1,6 +1,9 @@
 
 const { searchWithExpansion } = require("./dispatch-search.js");
 const { rank } = require("./ranking.js");
+const { bruteForceNearby } = require("./candidate-search.js");
+const { isEligible } = require("./eligibility.js");
+const { performance } = require("node:perf_hooks");
 
 
 
@@ -93,12 +96,19 @@ function dispatchGroup(registry, group, now, cfg) {
     }
 
     // 6. Rank eligible drivers.
+    const rankingStartedAt = cfg.performanceStats
+        ? performance.now()
+        : 0;
     const rankedDrivers = rank(
         candidateDrivers,
         group,
         now,
         cfg
     );
+    if (cfg.performanceStats) {
+        cfg.performanceStats.driverRankingMs +=
+            performance.now() - rankingStartedAt;
+    }
 
     // 7. Select top K.
     const offers = rankedDrivers.slice(0, cfg.topK);
@@ -118,6 +128,90 @@ function dispatchGroup(registry, group, now, cfg) {
     };
 }
 
+function dispatchNearestGroup(registry, group, now, cfg, searchMode) {
+    if (!["brute-force", "grid"].includes(searchMode)) {
+        throw new TypeError("Invalid nearest-driver search mode");
+    }
+
+    if (
+        !registry ||
+        typeof registry.get !== "function" ||
+        !Array.isArray(group) ||
+        group.length !== 1 ||
+        !cfg ||
+        !cfg.h3Index ||
+        !Array.isArray(cfg.radiiKm) ||
+        cfg.radiiKm.length === 0 ||
+        !Number.isInteger(cfg.topK) ||
+        cfg.topK < 1
+    ) {
+        throw new TypeError("Invalid nearest-driver dispatch configuration");
+    }
+
+    const request = group[0];
+    const radiusKm = cfg.radiiKm[cfg.radiiKm.length - 1];
+    const excludedDriverIds = new Set();
+    const groupState = cfg.groupOfferStates?.get(cfg.groupId);
+
+    if (groupState) {
+        for (const [driverId, cooldownUntil] of groupState.cooldownUntil) {
+            if (now < cooldownUntil) {
+                excludedDriverIds.add(driverId);
+            }
+        }
+    }
+
+    const eligible = searchMode === "grid"
+        ? searchWithExpansion(
+            registry,
+            cfg.h3Index,
+            group,
+            request.pickup,
+            now,
+            {
+                ...cfg,
+                minEligibleDrivers: 1,
+                excludedDriverIds
+            }
+        ).drivers
+        : bruteForceNearby(
+            registry,
+            request.pickup.lat,
+            request.pickup.lng,
+            radiusKm,
+            cfg.performanceStats
+        ).filter(candidate => {
+            const driver = registry.get(candidate.id);
+            const eligibilityStartedAt = cfg.performanceStats
+                ? performance.now()
+                : 0;
+            const isDriverEligible = driver && isEligible(
+                driver,
+                group,
+                now,
+                { ...cfg, excludedDriverIds }
+            ).ok;
+            if (cfg.performanceStats) {
+                cfg.performanceStats.eligibilityMs +=
+                    performance.now() - eligibilityStartedAt;
+                cfg.performanceStats.eligibilityChecks++;
+            }
+            return isDriverEligible;
+        });
+
+    const offers = eligible
+        .slice(0, 1)
+        .map(candidate => ({
+            driverId: candidate.id,
+            distanceKm: candidate.distanceKm
+        }));
+
+    return {
+        status: offers.length > 0 ? "ok" : "no_driver",
+        groupId: cfg.groupId ?? null,
+        offers
+    };
+}
 
 
 function reserveDriver(registry, driverId, groupId, now) {
@@ -164,5 +258,6 @@ function reserveDriver(registry, driverId, groupId, now) {
 
 module.exports = {
     dispatchGroup,
+    dispatchNearestGroup,
     reserveDriver
 };

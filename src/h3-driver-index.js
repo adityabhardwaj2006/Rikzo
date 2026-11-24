@@ -1,9 +1,12 @@
 
 const h3 = require("h3-js");
+const { performance } = require("node:perf_hooks");
 
 const {
     assertValidLatLng
 } = require("./geo.js");
+
+const MAX_CACHED_GRID_DISK_CELLS = 250_000;
 
 class H3DriverIndex {
 
@@ -19,6 +22,9 @@ class H3DriverIndex {
         this.resolution = resolution;
         this.cellToDrivers = new Map();
         this.driverToCell = new Map();
+        this.performanceStats = null;
+        this.gridDiskCache = new Map();
+        this.cachedGridDiskCellCount = 0;
     }
 
     // Convert GPS coordinates into an H3 cell.
@@ -90,6 +96,8 @@ class H3DriverIndex {
 
     // Move a driver to a new GPS location.
     move(id, lat, lng) {
+        const stats = this.performanceStats;
+        const startedAt = stats ? performance.now() : 0;
         const oldCell = this.driverToCell.get(id);
 
         if (oldCell === undefined) {
@@ -100,6 +108,10 @@ class H3DriverIndex {
 
         // Nothing to do if both locations are in the same cell.
         if (oldCell === newCell) {
+            if (stats) {
+                stats.h3IndexUpdateMs += performance.now() - startedAt;
+                stats.h3IndexUpdates++;
+            }
             return false;
         }
 
@@ -124,11 +136,19 @@ class H3DriverIndex {
         // Update driver-to-cell mapping.
         this.driverToCell.set(id, newCell);
 
+        if (stats) {
+            stats.h3IndexUpdateMs += performance.now() - startedAt;
+            stats.h3IndexUpdates++;
+        }
+
         return true;
     }
 
     // Find nearby H3 cells and collect their driver IDs.
-    candidateSearch(lat, lng, radiusKm) {
+    candidateSearch(lat, lng, radiusKm, { includeCells = true } = {}) {
+        const stats = this.performanceStats;
+        const startedAt = stats ? performance.now() : 0;
+
         assertValidLatLng(lat, lng);
 
         if (!Number.isFinite(radiusKm) || radiusKm < 0) {
@@ -153,15 +173,58 @@ class H3DriverIndex {
         ) + 2;
 
         // Get all surrounding H3 cells.
-        const cells = h3.gridDisk(originCell, k);
+        const cacheKey = `${originCell}:${k}`;
+        let gridDisk = this.gridDiskCache.get(cacheKey);
+
+        if (gridDisk) {
+            this.gridDiskCache.delete(cacheKey);
+            this.gridDiskCache.set(cacheKey, gridDisk);
+            if (stats) {
+                stats.h3GridDiskCacheHits++;
+            }
+        } else {
+            const generationStartedAt = stats ? performance.now() : 0;
+            const cells = h3.gridDisk(originCell, k);
+            const cellSet = new Set(cells);
+
+            if (stats) {
+                stats.h3CellGenerationMs += performance.now() - generationStartedAt;
+                stats.h3CellsGenerated += cells.length;
+                stats.h3GridDiskCacheMisses++;
+            }
+
+            gridDisk = { cells, cellSet };
+            if (cells.length <= MAX_CACHED_GRID_DISK_CELLS) {
+                while (
+                    this.cachedGridDiskCellCount + cells.length >
+                    MAX_CACHED_GRID_DISK_CELLS
+                ) {
+                    const oldestKey = this.gridDiskCache.keys().next().value;
+                    const oldest = this.gridDiskCache.get(oldestKey);
+                    this.gridDiskCache.delete(oldestKey);
+                    this.cachedGridDiskCellCount -= oldest.cells.length;
+                }
+
+                this.gridDiskCache.set(cacheKey, gridDisk);
+                this.cachedGridDiskCellCount += cells.length;
+            }
+        }
+
+        if (stats) {
+            stats.h3CandidateSearches++;
+            stats.h3CellsInDisks += gridDisk.cells.length;
+        }
 
         // Collect unique driver IDs.
         const candidates = new Set();
+        const traversalStartedAt = stats ? performance.now() : 0;
 
-        for (const cell of cells) {
-            const drivers = this.cellToDrivers.get(cell);
+        for (const [cell, drivers] of this.cellToDrivers) {
+            if (stats) {
+                stats.h3CellLookups++;
+            }
 
-            if (!drivers) {
+            if (!gridDisk.cellSet.has(cell)) {
                 continue;
             }
 
@@ -170,9 +233,23 @@ class H3DriverIndex {
             }
         }
 
+        if (stats) {
+            stats.h3CellTraversalMs += performance.now() - traversalStartedAt;
+        }
+
+        const sortStartedAt = stats ? performance.now() : 0;
+        const candidateIds = Array.from(candidates).sort();
+
+        if (stats) {
+            stats.h3CandidateSortMs += performance.now() - sortStartedAt;
+            stats.h3CandidateSearchMs += performance.now() - startedAt;
+            stats.h3CandidateIds += candidateIds.length;
+        }
+
         return {
-            cells,
-            candidateIds: Array.from(candidates).sort()
+            cells: includeCells ? gridDisk.cells.slice() : null,
+            cellCount: gridDisk.cells.length,
+            candidateIds
         };
     }
 
@@ -182,7 +259,8 @@ class H3DriverIndex {
         return this.candidateSearch(
             lat,
             lng,
-            radiusKm
+            radiusKm,
+            { includeCells: false }
         ).candidateIds;
     }
 }

@@ -16,9 +16,8 @@ const baseCfg = {
     hub: HUB,
     capacity: 4,
     minGroupSize: 2,
-    minSmallerGroup: 1,
     holdMaxSec: 120,
-    fallbackPolicy: "solo"
+    fallbackPolicy: "cancel"
 };
 
 function main() {

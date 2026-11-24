@@ -69,6 +69,13 @@ test('rejects a fractional passenger count', () => {
     );
 });
 
+test('rejects more than two passengers in one request', () => {
+    assert.equal(
+        isValidRequest({ ...validRequest, passengers: 3 }),
+        false
+    );
+});
+
 
 test('accepts generated synthetic requests', () => {
     const requests = generateRequests({

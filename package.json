@@ -15,7 +15,8 @@
   "type": "commonjs",
   "main": "app.js",
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "baselines": "node scripts/run-baselines.js"
   },
   "dependencies": {
     "express": "^5.3.0",

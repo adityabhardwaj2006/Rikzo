@@ -43,7 +43,8 @@ function isValidRequest(request) {
 
     if (
         !Number.isInteger(request.passengers) ||
-        request.passengers < 1
+        request.passengers < 1 ||
+        request.passengers > 2
     ) {
         return false;
     }
@@ -72,15 +73,15 @@ function isEligible(driver, group, now, cfg) {
         throw new TypeError("Invalid eligibility configuration");
     }
 
-    if (
-        cfg.excludedDriverIds &&
-        cfg.excludedDriverIds.has(driver.id)
-    ) {
-        return {
-            ok: false,
-            reason: "excluded"
-        };
-    }
+    // if (
+    //     cfg.excludedDriverIds &&
+    //     cfg.excludedDriverIds.has(driver.id)
+    // ) {
+    //     return {
+    //         ok: false,
+    //         reason: "excluded"
+    //     };
+    // }
 
     const cooldownMs = cfg.cooldownMs ?? 0;
     const excludedDriverIds = cfg.excludedDriverIds ?? [];

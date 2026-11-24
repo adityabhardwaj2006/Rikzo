@@ -42,7 +42,7 @@ test('generates valid pickup and drop-off coordinates', () => {
     }
 });
 
-test('passenger counts are between 1 and 3', () => {
+test('passenger counts are between 1 and 2', () => {
     const requests = generateRequests({
         ...options,
         count: 100
@@ -51,7 +51,7 @@ test('passenger counts are between 1 and 3', () => {
     for (const request of requests) {
         assert.ok(Number.isInteger(request.passengers));
         assert.ok(request.passengers >= 1);
-        assert.ok(request.passengers <= 3);
+        assert.ok(request.passengers <= 2);
     }
 });
 

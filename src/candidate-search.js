@@ -1,7 +1,8 @@
 
 const { haversineKm, assertValidLatLng } = require("./geo.js");
+const { performance } = require("node:perf_hooks");
 
-function bruteForceNearby(registry, lat, lng, radiusKm) {
+function bruteForceNearby(registry, lat, lng, radiusKm, performanceStats = null) {
 
     // Validate the search location.
     assertValidLatLng(lat, lng);
@@ -21,6 +22,9 @@ function bruteForceNearby(registry, lat, lng, radiusKm) {
 
     // Check every driver.
     for (const driver of drivers) {
+        if (performanceStats) {
+            performanceStats.rawDriversScanned++;
+        }
 
         // Only available drivers can accept new passengers.
         if (driver.status !== "available") {
@@ -28,12 +32,20 @@ function bruteForceNearby(registry, lat, lng, radiusKm) {
         }
 
         // Calculate distance from passenger to driver.
+        const distanceStartedAt = performanceStats
+            ? performance.now()
+            : 0;
         const distanceKm = haversineKm(
             lat,
             lng,
             driver.lat,
             driver.lng
         );
+        if (performanceStats) {
+            performanceStats.exactDistanceMs +=
+                performance.now() - distanceStartedAt;
+            performanceStats.exactDistanceChecks++;
+        }
 
         // Include drivers on the radius boundary too.
         if (distanceKm <= radiusKm) {
@@ -46,6 +58,9 @@ function bruteForceNearby(registry, lat, lng, radiusKm) {
 
     // Nearest driver first.
     // If distances are equal, sort by driver ID.
+    const sortStartedAt = performanceStats
+        ? performance.now()
+        : 0;
     nearbyDrivers.sort((a, b) => {
         if (a.distanceKm !== b.distanceKm) {
             return a.distanceKm - b.distanceKm;
@@ -53,6 +68,11 @@ function bruteForceNearby(registry, lat, lng, radiusKm) {
 
         return a.id.localeCompare(b.id);
     });
+    if (performanceStats) {
+        performanceStats.driverRankingMs +=
+            performance.now() - sortStartedAt;
+        performanceStats.eligibleDriversFound += nearbyDrivers.length;
+    }
 
     return nearbyDrivers;
 }

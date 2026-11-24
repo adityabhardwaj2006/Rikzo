@@ -237,3 +237,30 @@ test("returns sorted unique driver IDs", () => {
 
     assert.deepEqual(result, ["D001", "D002", "D003"]);
 });
+
+test("cached cell disks reflect driver movement without duplicate IDs", () => {
+    const index = new H3DriverIndex(9);
+    const driver = makeDriver();
+    index.insert(driver);
+
+    const first = index.candidateSearch(
+        driver.lat,
+        driver.lng,
+        1
+    );
+    first.cells.pop();
+
+    const cachedSearch = index.candidateSearch(
+        driver.lat,
+        driver.lng,
+        1
+    );
+    assert.ok(cachedSearch.cells.length > first.cells.length);
+    assert.deepEqual(cachedSearch.candidateIds, ["D001"]);
+
+    index.move("D001", 28.7, 77.3);
+    assert.deepEqual(
+        index.candidateIds(driver.lat, driver.lng, 1),
+        []
+    );
+});

@@ -2,7 +2,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { calculateMetrics } = require("../src/metrics.js");
+const { calculateMetrics,calculateGini } = require("../src/metrics.js");
 const { haversineKm } = require("../src/geo.js");
 
 const hub = { lat: 0, lng: 0 };
@@ -11,6 +11,215 @@ const cfg = {
     hub,
     capacity: 4
 };
+
+
+
+test("calculates P50, P90 and P99 dispatch wait", () => {
+    const riders = Array.from({ length: 100 }, (_, index) =>
+        createRider(
+            `R${index}`,
+            { lat: 0, lng: 0 },
+            { lat: 0, lng: 0.01 },
+            0
+        )
+    );
+
+    const group = {
+        riders,
+        dispatchedAt: 100000,
+        route: {
+            pickupOrder: riders,
+            order: riders
+        }
+    };
+
+    const metrics = calculateMetrics(
+        {
+            ...createResult([group]),
+            state: {
+                events: [{
+                    type: "trip_completed",
+                    requestIds: riders.map(rider => rider.id)
+                }]
+            }
+        },
+        cfg
+    );
+
+    assert.equal(metrics.p50WaitMinutes, 100 / 60);
+    assert.equal(metrics.p90WaitMinutes, 100 / 60);
+    assert.equal(metrics.p99WaitMinutes, 100 / 60);
+});
+
+
+test("counts served and unserved riders", () => {
+    const state = {
+        requestStates: new Map([
+            ["R001", { status: "completed" }],
+            ["R002", { status: "completed" }],
+            ["R003", { status: "cancelled" }],
+            ["R004", { status: "waiting" }]
+        ]),
+        events: [
+            {
+                type: "completed",
+                tripId: "T-G1",
+                driverId: "D1",
+                requestIds: ["R001", "R002"],
+                passengerCount: 2,
+                seatCapacity: 4,
+                emptyDistanceKm: 0.5
+            }
+        ]
+    };
+
+    const metrics = calculateMetrics(
+        {
+            ...createResult(),
+            state,
+            driverIds: ["D1", "D2"]
+        },
+        cfg
+    );
+
+    assert.equal(metrics.servedRiders, 2);
+    assert.equal(metrics.unservedRiders, 2);
+    assert.equal(metrics.completedTrips, 1);
+});
+
+
+test("calculates average offers per group", () => {
+    const state = {
+        requestStates: new Map(),
+        events: [
+            { type: "offered", groupId: "G1", driverId: "D1" },
+            { type: "offered", groupId: "G1", driverId: "D2" },
+            { type: "offered", groupId: "G2", driverId: "D3" }
+        ]
+    };
+
+    const metrics = calculateMetrics(
+        {
+            ...createResult(),
+            state,
+            driverIds: []
+        },
+        cfg
+    );
+
+    assert.equal(metrics.totalOffers, 3);
+    assert.equal(metrics.averageOffersPerGroup, 1.5);
+});
+
+
+test("calculates seat utilisation and empty kilometres", () => {
+    const state = {
+        requestStates: new Map(),
+        events: [
+            {
+                type: "completed",
+                tripId: "T1",
+                driverId: "D1",
+                requestIds: ["R1", "R2", "R3"],
+                passengerCount: 3,
+                seatCapacity: 4,
+                emptyDistanceKm: 1.2
+            },
+            {
+                type: "completed",
+                tripId: "T2",
+                driverId: "D2",
+                requestIds: ["R4", "R5"],
+                passengerCount: 2,
+                seatCapacity: 4,
+                emptyDistanceKm: 0.8
+            }
+        ]
+    };
+
+    const metrics = calculateMetrics(
+        {
+            ...createResult(),
+            state,
+            driverIds: ["D1", "D2"]
+        },
+        cfg
+    );
+
+    assert.equal(metrics.seatUtilisation, 5 / 8);
+    assert.ok(Math.abs(metrics.totalEmptyKm - 2) < 1e-10);
+});
+
+
+test("calculates driver trip fairness including zero-trip drivers", () => {
+    const state = {
+        requestStates: new Map(),
+        events: [
+            {
+                type: "completed",
+                tripId: "T1",
+                driverId: "D1",
+                requestIds: ["R1"],
+                passengerCount: 1,
+                seatCapacity: 4,
+                emptyDistanceKm: 0
+            },
+            {
+                type: "completed",
+                tripId: "T2",
+                driverId: "D1",
+                requestIds: ["R2"],
+                passengerCount: 1,
+                seatCapacity: 4,
+                emptyDistanceKm: 0
+            },
+            {
+                type: "completed",
+                tripId: "T3",
+                driverId: "D2",
+                requestIds: ["R3"],
+                passengerCount: 1,
+                seatCapacity: 4,
+                emptyDistanceKm: 0
+            }
+        ]
+    };
+
+    const metrics = calculateMetrics(
+        {
+            ...createResult(),
+            state,
+            driverIds: ["D1", "D2", "D3"]
+        },
+        cfg
+    );
+
+    assert.deepEqual(
+        metrics.driverTripCounts,
+        [2, 1, 0]
+    );
+
+    assert.ok(
+        Math.abs(metrics.driverTripGini - 4 / 9) < 1e-10
+    );
+});
+
+
+test("calculates zero Gini when all drivers have equal trip counts", () => {
+    assert.equal(
+        calculateGini([3, 3, 3, 3]),
+        0
+    );
+});
+
+
+test("returns zero Gini when no driver has completed a trip", () => {
+    assert.equal(
+        calculateGini([0, 0, 0]),
+        0
+    );
+});
+
 
 function createRider(id, pickup, dropoff, requestedAt) {
     return {
@@ -58,7 +267,15 @@ test("calculates fill rate, waiting time and group size", () => {
     };
 
     const metrics = calculateMetrics(
-        createResult([group]),
+        {
+            ...createResult([group]),
+            state: {
+                events: [{
+                    type: "trip_completed",
+                    requestIds: [riderA.id, riderB.id]
+                }]
+            }
+        },
         cfg
     );
 
