@@ -2,7 +2,12 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { calculateMetrics,calculateGini } = require("../src/metrics.js");
+const {
+    calculateMetrics,
+    calculateGini,
+    percentile
+} = require("../src/metrics.js");
+
 const { haversineKm } = require("../src/geo.js");
 
 const hub = { lat: 0, lng: 0 };
@@ -11,6 +16,51 @@ const cfg = {
     hub,
     capacity: 4
 };
+
+
+
+test("calculates percentiles using nearest-rank method", () => {
+    const values = [50, 10, 40, 20, 30];
+
+    assert.equal(percentile(values, 0), 10);
+    assert.equal(percentile(values, 50), 30);
+    assert.equal(percentile(values, 90), 50);
+    assert.equal(percentile(values, 100), 50);
+});
+
+test("returns zero percentile for empty arrays", () => {
+    assert.equal(percentile([], 50), 0);
+});
+
+test("does not modify the original percentile array", () => {
+    const values = [30, 10, 20];
+
+    percentile(values, 50);
+
+    assert.deepEqual(values, [30, 10, 20]);
+});
+
+test("rejects invalid percentile inputs", () => {
+    assert.throws(
+        () => percentile("invalid", 50),
+        TypeError
+    );
+
+    assert.throws(
+        () => percentile([10, 20], -1),
+        RangeError
+    );
+
+    assert.throws(
+        () => percentile([10, 20], 101),
+        RangeError
+    );
+
+    assert.throws(
+        () => percentile([10, Infinity], 50),
+        TypeError
+    );
+});
 
 
 
