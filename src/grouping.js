@@ -128,7 +128,7 @@ function formGroup(pool, now, cfg) {
         let group = [seed];
         let occupiedSeats = seed.passengers;
 
-        let currentRoute = bestDropRoute(cfg.hub, group);
+        let currentRoute = bestDropRoute(cfg.hub, group, cfg);
 
         if (currentRoute === null) {
             continue;
@@ -160,7 +160,8 @@ function formGroup(pool, now, cfg) {
 
                 const proposedRoute = bestDropRoute(
                     cfg.hub,
-                    proposedGroup
+                    proposedGroup,
+                    cfg
                 );
 
                 if (proposedRoute === null) {
@@ -380,7 +381,7 @@ function exactBestPartition(pool, now, cfg) {
             }
 
             // Check route and detour constraints.
-            const route = bestDropRoute(cfg.hub, candidateGroup);
+            const route = bestDropRoute(cfg.hub, candidateGroup, cfg);
 
             if (route === null) {
                 continue;

@@ -99,6 +99,44 @@ test("calculates P50, P90 and P99 dispatch wait", () => {
     assert.equal(metrics.p50WaitMinutes, 100 / 60);
     assert.equal(metrics.p90WaitMinutes, 100 / 60);
     assert.equal(metrics.p99WaitMinutes, 100 / 60);
+    assert.equal(metrics.maxWaitMinutes, 100 / 60);
+});
+
+test("measures wait through actual trip start rather than group readiness", () => {
+    const rider = createRider(
+        "R-start",
+        { lat: 0, lng: 0 },
+        { lat: 0, lng: 0.01 },
+        0
+    );
+    const metrics = calculateMetrics(
+        {
+            ...createResult([{
+                riders: [rider],
+                dispatchedAt: 100000,
+                route: {
+                    pickupOrder: [rider],
+                    order: [rider]
+                }
+            }]),
+            state: {
+                requestStates: new Map([
+                    [rider.id, { status: "completed", groupId: "G1" }]
+                ]),
+                events: [
+                    { type: "trip_started", groupId: "G1", at: 200000 },
+                    {
+                        type: "completed",
+                        tripId: "T1",
+                        requestIds: [rider.id]
+                    }
+                ]
+            }
+        },
+        cfg
+    );
+
+    assert.equal(metrics.maxWaitMinutes, 200000 / 60000);
 });
 
 
@@ -134,6 +172,7 @@ test("counts served and unserved riders", () => {
 
     assert.equal(metrics.servedRiders, 2);
     assert.equal(metrics.unservedRiders, 2);
+    assert.equal(metrics.servedPercentage, 50);
     assert.equal(metrics.completedTrips, 1);
 });
 
@@ -159,6 +198,39 @@ test("calculates average offers per group", () => {
 
     assert.equal(metrics.totalOffers, 3);
     assert.equal(metrics.averageOffersPerGroup, 1.5);
+});
+
+test("reports the share of ready groups receiving at least three offers", () => {
+    const state = {
+        requestStates: new Map(),
+        events: [
+            { type: "group_ready_for_dispatch", groupId: "G1" },
+            { type: "group_ready_for_dispatch", groupId: "G2" },
+            { type: "group_ready_for_dispatch", groupId: "G3" },
+            { type: "group_ready_for_dispatch", groupId: "G4" },
+            { type: "offered", groupId: "G1", driverId: "D1" },
+            { type: "offered", groupId: "G1", driverId: "D2" },
+            { type: "offered", groupId: "G1", driverId: "D3" },
+            { type: "offered", groupId: "G2", driverId: "D1" },
+            { type: "offered", groupId: "G2", driverId: "D2" },
+            { type: "offered", groupId: "G2", driverId: "D3" },
+            { type: "offered", groupId: "G2", driverId: "D4" },
+            { type: "offered", groupId: "G3", driverId: "D1" },
+            { type: "offered", groupId: "G3", driverId: "D2" }
+        ]
+    };
+
+    const metrics = calculateMetrics(
+        {
+            ...createResult(),
+            state,
+            driverIds: []
+        },
+        cfg
+    );
+
+    assert.equal(metrics.groupsNeedingThreePlusOffers, 2);
+    assert.equal(metrics.shareGroupsNeedingThreePlusOffers, 0.5);
 });
 
 

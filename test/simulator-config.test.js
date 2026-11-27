@@ -14,6 +14,9 @@ test("creates configuration with default values", () => {
     assert.equal(cfg.nDrivers, 100);
     assert.equal(cfg.capacity, 4);
     assert.equal(cfg.acceptProb, 0.8);
+    assert.equal(cfg.batchAssignment, true);
+    assert.equal(cfg.groupAgeWeight, 30);
+    assert.equal(cfg.idleWeight, 0);
 });
 
 
@@ -79,5 +82,20 @@ test("rejects solo fallback because the simulator only supports cancellation", (
     assert.throws(
         () => createSimulatorConfig({ fallbackPolicy: "solo" }),
         /fallbackPolicy must be cancel/
+    );
+});
+
+test("validates batch assignment fairness weights", () => {
+    assert.throws(
+        () => createSimulatorConfig({ groupAgeWeight: -1 }),
+        RangeError
+    );
+    assert.throws(
+        () => createSimulatorConfig({ idleWeight: Infinity }),
+        RangeError
+    );
+    assert.throws(
+        () => createSimulatorConfig({ batchAssignment: "yes" }),
+        TypeError
     );
 });

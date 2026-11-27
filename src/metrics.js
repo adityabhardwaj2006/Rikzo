@@ -120,6 +120,15 @@ function calculateMetrics(result, cfg) {
     }
 
     const completedEvents = getCompletedEvents(events);
+    const tripStartedAtByGroupId = new Map(
+        events
+            .filter(event =>
+                event.type === "trip_started" &&
+                event.groupId &&
+                Number.isFinite(event.at)
+            )
+            .map(event => [event.groupId, event.at])
+    );
     const completedRequestIds = new Set(
         completedEvents.flatMap(event => event.requestIds ?? [])
     );
@@ -180,15 +189,21 @@ function calculateMetrics(result, cfg) {
         totalSeats += cfg.capacity;
         totalGroupSize += riders.length;
 
-        // Request arrival -> group dispatch.
+        // Request arrival -> trip start.
         for (const rider of riders) {
             if (!completedRequestIds.has(rider.id)) {
                 continue;
             }
 
+            const requestState = result.state?.requestStates instanceof Map
+                ? result.state.requestStates.get(rider.id)
+                : undefined;
+            const serviceStartedAt = requestState?.groupId
+                ? tripStartedAtByGroupId.get(requestState.groupId)
+                : undefined;
             const waitMs = Math.max(
                 0,
-                group.dispatchedAt - rider.requestedAt
+                (serviceStartedAt ?? group.dispatchedAt) - rider.requestedAt
             );
 
             waitingTimes.push(waitMs / 60000);
@@ -284,6 +299,11 @@ function calculateMetrics(result, cfg) {
     const p90WaitMinutes = percentile(waitingTimes, 90);
     const p95WaitMinutes = percentile(waitingTimes, 95);
     const p99WaitMinutes = percentile(waitingTimes, 99);
+    const maxWaitMinutes = waitingTimes.length > 0
+        ? waitingTimes.reduce((maximum, value) =>
+            Math.max(maximum, value),
+        0)
+        : 0;
 
     const dispatchedRiderCount = groups.reduce(
         (total, group) => total + group.riders.length,
@@ -316,6 +336,9 @@ function calculateMetrics(result, cfg) {
         0,
         totalRequests - servedRiders
     );
+    const servedPercentage = totalRequests > 0
+        ? 100 * servedRiders / totalRequests
+        : 0;
 
     // ------------------------------------------
     // OFFERS PER GROUP
@@ -353,6 +376,12 @@ function calculateMetrics(result, cfg) {
 
     const averageOffersPerGroup = readyGroupIds.size > 0
         ? totalOffers / readyGroupIds.size
+        : 0;
+    const groupsNeedingThreePlusOffers = Array.from(readyGroupIds)
+        .filter(groupId => (offersPerGroup.get(groupId) ?? 0) >= 3)
+        .length;
+    const shareGroupsNeedingThreePlusOffers = readyGroupIds.size > 0
+        ? groupsNeedingThreePlusOffers / readyGroupIds.size
         : 0;
 
     // ------------------------------------------
@@ -460,14 +489,18 @@ function calculateMetrics(result, cfg) {
         p50WaitMinutes,
         p90WaitMinutes,
         p99WaitMinutes,
+        maxWaitMinutes,
 
         totalOffers,
         averageOffersPerGroup,
+        groupsNeedingThreePlusOffers,
+        shareGroupsNeedingThreePlusOffers,
 
         completedTrips: completedTrips.length,
         seatUtilisation,
         totalEmptyKm,
 
+        servedPercentage,
         driverTripGini,
         driverTripCounts
     };

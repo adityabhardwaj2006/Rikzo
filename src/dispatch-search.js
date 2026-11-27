@@ -2,32 +2,22 @@
 const { haversineKm, assertValidLatLng } = require("./geo.js");
 const { isEligible } = require("./eligibility.js");
 const { performance } = require("node:perf_hooks");
-
-function getSearchCellCount(searchResult) {
-    if (
-        Number.isSafeInteger(searchResult?.cellCount) &&
-        searchResult.cellCount >= 0
-    ) {
-        return searchResult.cellCount;
-    }
-
-    if (Array.isArray(searchResult?.cells)) {
-        return searchResult.cells.length;
-    }
-
-    throw new TypeError("Invalid candidate search result");
-}
+const { assertSpatialIndex } = require("./spatial-index.js");
+const {
+    checkGraphDistance,
+    summarizeDistanceDecisions
+} = require("./routing/graph-distance-eligibility.js");
 
 function searchWithExpansion(registry, h3Index, group, hub, now, cfg) {
     // Validate dependencies.
     if (
         !registry ||
         typeof registry.get !== "function" ||
-        !h3Index ||
-        typeof h3Index.candidateSearch !== "function"
+        !h3Index
     ) {
         throw new TypeError("Invalid search dependencies");
     }
+    assertSpatialIndex(h3Index);
 
     if (!Array.isArray(group) || group.length === 0) {
         throw new TypeError("Invalid passenger group");
@@ -69,26 +59,46 @@ function searchWithExpansion(registry, h3Index, group, hub, now, cfg) {
         excluded: 0,
         cooldown: 0
     };
+    const graphDistanceDecisions = [];
+    if (cfg.maxRoadPickupDistanceKm != null) {
+        if (
+            !Number.isFinite(cfg.maxRoadPickupDistanceKm) ||
+            cfg.maxRoadPickupDistanceKm < 0 ||
+            !cfg.graphEtaProvider
+        ) {
+            throw new TypeError("Invalid graph-distance eligibility configuration");
+        }
+        rejectedBy.graphDistance = 0;
+    }
 
     let rawScanned = 0;
     let radiusUsedKm = 0;
-    let cellsVisited = 0;
+    let regionsVisited = 0;
 
     // Try each radius, starting with the smallest.
     for (const radiusKm of cfg.radiiKm) {
         radiusUsedKm = radiusKm;
 
-        const searchResult = h3Index.candidateSearch(
+        const searchResult = h3Index.candidatesWithin(
             hub.lat,
             hub.lng,
-            radiusKm,
-            { includeCells: false }
+            radiusKm
         );
+        if (
+            !searchResult ||
+            !Array.isArray(searchResult.candidateIds) ||
+            !searchResult.candidateIds.every(id => typeof id === "string") ||
+            !Number.isSafeInteger(searchResult.regionsVisited) ||
+            searchResult.regionsVisited < 0 ||
+            !Number.isSafeInteger(searchResult.candidatesScanned) ||
+            searchResult.candidatesScanned < 0
+        ) {
+            throw new TypeError("Invalid spatial-index search result");
+        }
 
-        // Expansions use nested grid disks from the same origin.
-        cellsVisited = Math.max(
-            cellsVisited,
-            getSearchCellCount(searchResult)
+        regionsVisited = Math.max(
+            regionsVisited,
+            searchResult.regionsVisited
         );
 
         const candidateIds = searchResult.candidateIds;
@@ -146,6 +156,21 @@ function searchWithExpansion(registry, h3Index, group, hub, now, cfg) {
                 continue;
             }
 
+            if (cfg.maxRoadPickupDistanceKm != null) {
+                const graphDecision = checkGraphDistance({
+                    graph: cfg.graphEtaProvider.graph ?? cfg.graph,
+                    graphEta: cfg.graphEtaProvider,
+                    driver,
+                    group,
+                    maxRoadDistanceKm: cfg.maxRoadPickupDistanceKm
+                });
+                graphDistanceDecisions.push(graphDecision);
+                if (!graphDecision.ok) {
+                    rejectedBy.graphDistance++;
+                    continue;
+                }
+            }
+
             eligibleDrivers.push({
                 id: driver.id,
                 distanceKm
@@ -178,10 +203,14 @@ function searchWithExpansion(registry, h3Index, group, hub, now, cfg) {
         return {
             drivers: eligibleDrivers,
             radiusUsedKm,
-            cellsVisited,
+            cellsVisited: regionsVisited,
+            regionsVisited,
             rawScanned,
             eligible: eligibleDrivers.length,
             rejectedBy,
+            graphDistance: cfg.maxRoadPickupDistanceKm != null
+                ? summarizeDistanceDecisions(graphDistanceDecisions)
+                : null,
             foundEnough:
                 eligibleDrivers.length >= cfg.minEligibleDrivers
         };

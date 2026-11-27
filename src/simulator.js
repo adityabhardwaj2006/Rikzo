@@ -31,6 +31,7 @@ const {
     dispatchNearestGroup
 } = require("./dispatch.js");
 const { respondToOffer } = require("./offer-response.js");
+const { assignMinimumCost } = require("./batch-assignment.js");
 
 const {
     startTrip,
@@ -410,6 +411,143 @@ function recordDissolvedGroups(state, riders, reason) {
     }
 }
 
+function cancelRequest({
+    state,
+    registry,
+    requestId,
+    now,
+    pendingOffers = new Map(),
+    groupOfferStates = new Map(),
+    cancelledRiders = []
+}) {
+    if (
+        !state ||
+        !(state.activeGroups instanceof Map) ||
+        !(state.activeTrips instanceof Map) ||
+        !Array.isArray(state.waitingPool) ||
+        !registry ||
+        typeof registry.get !== "function" ||
+        typeof requestId !== "string" ||
+        !requestId.trim() ||
+        !Number.isFinite(now) ||
+        now < 0 ||
+        !(pendingOffers instanceof Map) ||
+        !(groupOfferStates instanceof Map) ||
+        !Array.isArray(cancelledRiders)
+    ) {
+        throw new TypeError("Invalid request cancellation details");
+    }
+
+    const requestState = state.requestStates.get(requestId);
+    if (!requestState) {
+        return { success: false, reason: "request_not_found" };
+    }
+    if (["completed", "cancelled", "expired", "unserved"].includes(requestState.status)) {
+        return { success: false, reason: "request_terminal" };
+    }
+
+    let cancelledRider = null;
+    let returnedRiders = [];
+
+    for (const [groupId, group] of state.activeGroups) {
+        const rider = group.riders.find(candidate => candidate.id === requestId);
+        if (!rider) {
+            continue;
+        }
+
+        cancelledRider = rider;
+        returnedRiders = group.riders.filter(candidate => candidate.id !== requestId);
+        state.activeGroups.delete(groupId);
+        pendingOffers.delete(groupId);
+        groupOfferStates.delete(groupId);
+
+        for (const member of group.riders) {
+            const memberState = state.requestStates.get(member.id);
+            memberState.groupId = null;
+            memberState.driverId = null;
+            if (member.id === requestId) {
+                memberState.status = "cancelled";
+            } else {
+                memberState.status = "waiting";
+                state.waitingPool.push(member);
+            }
+        }
+
+        recordEvent(state, "group_dissolved_after_cancellation", {
+            groupId,
+            cancelledRequestId: requestId,
+            returnedRequestIds: returnedRiders.map(member => member.id)
+        });
+        break;
+    }
+
+    if (!cancelledRider) {
+        for (const [tripId, trip] of state.activeTrips) {
+            const rider = trip.riders.find(candidate => candidate.id === requestId);
+            if (!rider) {
+                continue;
+            }
+
+            cancelledRider = rider;
+            returnedRiders = trip.riders.filter(candidate => candidate.id !== requestId);
+            const abortResult = abortTrip({
+                state,
+                registry,
+                tripId,
+                now,
+                reason: "rider_cancelled"
+            });
+            if (!abortResult.success) {
+                throw new Error(`Could not abort trip ${tripId} after rider cancellation`);
+            }
+
+            pendingOffers.delete(trip.groupId);
+            groupOfferStates.delete(trip.groupId);
+
+            for (const member of returnedRiders) {
+                const memberState = state.requestStates.get(member.id);
+                memberState.status = "waiting";
+                memberState.groupId = null;
+                memberState.driverId = null;
+                state.waitingPool.push(member);
+            }
+
+            requestState.groupId = null;
+            requestState.driverId = null;
+            recordEvent(state, "group_dissolved_after_cancellation", {
+                groupId: trip.groupId,
+                tripId,
+                cancelledRequestId: requestId,
+                returnedRequestIds: returnedRiders.map(member => member.id)
+            });
+            break;
+        }
+    }
+
+    if (!cancelledRider) {
+        const index = state.waitingPool.findIndex(rider => rider.id === requestId);
+        if (index >= 0) {
+            [cancelledRider] = state.waitingPool.splice(index, 1);
+        }
+    }
+
+    if (!cancelledRider) {
+        return { success: false, reason: "request_not_active" };
+    }
+
+    requestState.status = "cancelled";
+    requestState.groupId = null;
+    requestState.driverId = null;
+    cancelledRiders.push(cancelledRider);
+    recordEvent(state, "rider_cancelled", { requestId });
+
+    return {
+        success: true,
+        requestId,
+        returnedRequestIds: returnedRiders.map(rider => rider.id)
+    };
+}
+
 
 // --------------------------------------------------
 // DRIVER HEARTBEATS
@@ -786,8 +924,19 @@ function dispatchReadyGroups({
             groupId
         ])
     );
+    const inFlightDriverIds = new Set(
+        Array.from(pendingOffers.values())
+            .filter(offer => offer.waitingForTimeout && offer.driverId)
+            .map(offer => offer.driverId)
+    );
+    const dispatchableGroups = [];
+    const processingGroups = cfg.batchAssignment
+        ? groups
+        : [...groups].sort((a, b) =>
+            (a.createdAt ?? now) - (b.createdAt ?? now)
+        );
 
-    for (const group of groups) {
+    for (const group of processingGroups) {
         const groupId = groupIdsByRiders.get(group.riders);
 
         if (groupId === undefined) {
@@ -821,16 +970,22 @@ function dispatchReadyGroups({
         }
 
         const dispatchCfg = {
-                ...cfg,
-                h3Index,
-                groupId,
-                groupOfferStates,
-                performanceStats
+            ...cfg,
+            h3Index,
+            groupId,
+            groupOfferStates,
+            excludedDriverIds: inFlightDriverIds,
+            performanceStats
         };
+        if (cfg.batchAssignment) {
+            dispatchCfg.topK = Math.max(1, registry.size());
+            dispatchCfg.minEligibleDrivers = Math.max(1, registry.size());
+        }
         const dispatchStartedAt = performanceStats
             ? performance.now()
             : 0;
-        const result = dispatchStrategy === "pooling-grid"
+        const result = cfg.batchAssignment ||
+            dispatchStrategy === "pooling-grid"
             ? dispatchGroup(
                 registry,
                 group.riders,
@@ -852,7 +1007,40 @@ function dispatchReadyGroups({
                 performance.now() - dispatchStartedAt;
         }
 
-        if (result.status === "no_driver") {
+        if (
+            result.status === "no_driver" ||
+            result.offers.length === 0
+        ) {
+            const pendingOfferDeadlines = Array.from(pendingOffers.values())
+                .filter(offer =>
+                    offer.waitingForTimeout &&
+                    Number.isFinite(offer.deadlineAt) &&
+                    offer.deadlineAt > now
+                )
+                .map(offer => offer.deadlineAt);
+            const earliestPendingDeadline = pendingOfferDeadlines.length > 0
+                ? Math.min(...pendingOfferDeadlines)
+                : null;
+            if (
+                earliestPendingDeadline !== null &&
+                result.status === "no_driver"
+            ) {
+                group.nextDispatchAttemptAt = earliestPendingDeadline;
+                continue;
+            }
+
+            if (
+                cfg.batchAssignment &&
+                result.status !== "no_driver"
+            ) {
+                dispatchableGroups.push({
+                    group,
+                    groupId,
+                    offers: []
+                });
+                continue;
+            }
+
             group.nextDispatchAttemptAt = getNextDispatchAttemptAt({
                 group,
                 state,
@@ -890,8 +1078,43 @@ function dispatchReadyGroups({
         }
 
         group.noDriverRecorded = false;
+        const offers = cfg.batchAssignment
+            ? result.offers.filter(offer =>
+                !inFlightDriverIds.has(offer.driverId)
+            )
+            : (cfg.idleWeight ?? 0) > 0
+                ? [...result.offers].sort((a, b) => {
+                const driverA = registry.get(a.driverId);
+                const driverB = registry.get(b.driverId);
+                const idleMinutesA = Math.max(
+                    0,
+                    now - (driverA.lastTripEndAt ?? 0)
+                ) / 60000;
+                const idleMinutesB = Math.max(
+                    0,
+                    now - (driverB.lastTripEndAt ?? 0)
+                ) / 60000;
+                const costA = a.etaSec -
+                    (cfg.idleWeight ?? 0) * idleMinutesA;
+                const costB = b.etaSec -
+                    (cfg.idleWeight ?? 0) * idleMinutesB;
+                return costA - costB ||
+                    a.etaSec - b.etaSec ||
+                    a.driverId.localeCompare(b.driverId);
+                })
+                : result.offers;
+
+        if (cfg.batchAssignment) {
+            dispatchableGroups.push({
+                group,
+                groupId,
+                offers
+            });
+            continue;
+        }
+
         const pendingOffer = {
-            offers: result.offers,
+            offers,
             nextOfferIndex: 0,
             driverId: null,
             waitingForTimeout: false,
@@ -912,6 +1135,128 @@ function dispatchReadyGroups({
             pendingOffers,
             dispatchStrategy
         });
+        if (pendingOffer.waitingForTimeout && pendingOffer.driverId) {
+            inFlightDriverIds.add(pendingOffer.driverId);
+        }
+    }
+
+    if (!cfg.batchAssignment || dispatchableGroups.length === 0) {
+        return;
+    }
+
+    const driverIds = Array.from(new Set(
+        dispatchableGroups.flatMap(entry =>
+            entry.offers.map(offer => offer.driverId)
+        )
+    )).sort();
+    const driverColumn = new Map(
+        driverIds.map((driverId, index) => [driverId, index])
+    );
+    const groupAgesMinutes = dispatchableGroups.map(({ group }) =>
+        Math.max(0, now - (group.createdAt ?? now)) / 60000
+    );
+    const costs = dispatchableGroups.map(({ offers }, rowIndex) => {
+        const costsByDriver = Array(driverIds.length).fill(null);
+        const groupAgeMinutes = groupAgesMinutes[rowIndex];
+
+        for (const offer of offers) {
+            const driver = registry.get(offer.driverId);
+            if (!driver) {
+                continue;
+            }
+
+            const idleMinutes = Math.max(
+                0,
+                now - (driver.lastTripEndAt ?? 0)
+            ) / 60000;
+
+            costsByDriver[driverColumn.get(offer.driverId)] =
+                offer.etaSec -
+                (cfg.groupAgeWeight ?? 0) * groupAgeMinutes -
+                (cfg.idleWeight ?? 0) * idleMinutes;
+        }
+
+        return costsByDriver;
+    });
+
+    const assignments = assignMinimumCost(costs);
+    const groupAgeSpreadMinutes = groupAgesMinutes.length > 0
+        ? groupAgesMinutes.reduce(
+            (maximum, age) => Math.max(maximum, age),
+            -Infinity
+        ) - groupAgesMinutes.reduce(
+            (minimum, age) => Math.min(minimum, age),
+            Infinity
+        )
+        : 0;
+    const primaryDriverIds = new Set(
+        assignments.map(assignment => driverIds[assignment.columnIndex])
+    );
+    const assignedByRow = new Map(
+        assignments.map(assignment => [
+            assignment.rowIndex,
+            driverIds[assignment.columnIndex]
+        ])
+    );
+
+    recordEvent(state, "batch_assignment", {
+        groupCount: dispatchableGroups.length,
+        candidateDriverCount: driverIds.length,
+        eligiblePairCount: costs.reduce(
+            (total, row) => total + row.filter(Number.isFinite).length,
+            0
+        ),
+        assignedCount: assignments.length,
+        groupAgeSpreadMinutes,
+        assignments: assignments.map(assignment => ({
+            groupId: dispatchableGroups[assignment.rowIndex].groupId,
+            driverId: driverIds[assignment.columnIndex],
+            cost: assignment.cost
+        }))
+    });
+
+    const orderedEntries = dispatchableGroups
+        .map((entry, rowIndex) => ({ ...entry, rowIndex }))
+        .filter(entry => assignedByRow.has(entry.rowIndex))
+        .sort((a, b) =>
+            (a.group.createdAt ?? now) - (b.group.createdAt ?? now) ||
+            a.groupId.localeCompare(b.groupId)
+        );
+
+    for (const entry of orderedEntries) {
+        const primaryDriverId = assignedByRow.get(entry.rowIndex);
+        const primaryOffer = entry.offers.find(
+            offer => offer.driverId === primaryDriverId
+        );
+        const cascadeOffers = entry.offers.filter(offer =>
+            offer.driverId !== primaryDriverId &&
+            !primaryDriverIds.has(offer.driverId)
+        );
+        const pendingOffer = {
+            offers: [primaryOffer, ...cascadeOffers],
+            nextOfferIndex: 0,
+            driverId: null,
+            waitingForTimeout: false,
+            deadlineAt: null
+        };
+
+        entry.group.noDriverRecorded = false;
+        pendingOffers.set(entry.groupId, pendingOffer);
+        processOfferQueue({
+            state,
+            registry,
+            h3Index,
+            groupId: entry.groupId,
+            pendingOffer,
+            now,
+            groupOfferStates,
+            cfg,
+            pendingOffers,
+            dispatchStrategy
+        });
+        if (pendingOffer.waitingForTimeout && pendingOffer.driverId) {
+            inFlightDriverIds.add(pendingOffer.driverId);
+        }
     }
 }
 
@@ -963,6 +1308,7 @@ function processPendingOffers({
 
 function runSimulation({
     requests,
+    cancellations = [],
     durationMs,
     stepMs,
     cfg,
@@ -976,6 +1322,40 @@ function runSimulation({
         throw new TypeError(
             "Driver registry and H3 index are required"
         );
+    }
+
+    if (!Array.isArray(requests)) {
+        throw new TypeError("Requests must be an array");
+    }
+    if (!Array.isArray(cancellations)) {
+        throw new TypeError("Cancellations must be an array");
+    }
+
+    const requestById = new Map(requests.map(request => [request.id, request]));
+    const cancellationIds = new Set();
+    const sortedCancellations = [...cancellations];
+    if (sortedCancellations.some(cancellation =>
+        !cancellation ||
+        typeof cancellation.requestId !== "string" ||
+        !cancellation.requestId.trim() ||
+        !Number.isFinite(cancellation.at)
+    )) {
+        throw new TypeError("Invalid request cancellation");
+    }
+    sortedCancellations.sort(
+        (a, b) => a.at - b.at || a.requestId.localeCompare(b.requestId)
+    );
+    for (const cancellation of sortedCancellations) {
+        const request = requestById.get(cancellation?.requestId);
+        if (
+            !request ||
+            !Number.isFinite(cancellation.at) ||
+            cancellation.at < request.requestedAt ||
+            cancellationIds.has(cancellation.requestId)
+        ) {
+            throw new TypeError("Invalid or duplicate request cancellation");
+        }
+        cancellationIds.add(cancellation.requestId);
     }
 
     if (
@@ -1023,9 +1403,17 @@ function runSimulation({
     );
 
     let nextRequestIndex = 0;
+    let nextCancellationIndex = 0;
 
     const drainDurationMs = Math.ceil(maxDrainSec * 1000);
     const simulationEndTime = durationMs + drainDurationMs;
+    if (
+        sortedCancellations.some(
+            cancellation => cancellation.at > simulationEndTime
+        )
+    ) {
+        throw new RangeError("Cancellation is scheduled beyond the simulation drain limit");
+    }
     let drainLimitReached = false;
 
     const clockResult = runTickLoop(
@@ -1072,6 +1460,13 @@ function runSimulation({
                 sortedRequests[nextRequestIndex].requestedAt <= now
             ) {
                 const rider = sortedRequests[nextRequestIndex];
+
+                if (
+                    state.requestStates.get(rider.id)?.status === "cancelled"
+                ) {
+                    nextRequestIndex++;
+                    continue;
+                }
 
                 recordEvent(state, "request_created", {
                     requestId: rider.id
@@ -1151,6 +1546,38 @@ function runSimulation({
                 }
 
                 nextRequestIndex++;
+            }
+
+            while (
+                nextCancellationIndex < sortedCancellations.length &&
+                sortedCancellations[nextCancellationIndex].at <= now
+            ) {
+                const cancellation =
+                    sortedCancellations[nextCancellationIndex++];
+                const result = cancelRequest({
+                    state,
+                    registry,
+                    requestId: cancellation.requestId,
+                    now,
+                    pendingOffers,
+                    groupOfferStates,
+                    cancelledRiders
+                });
+
+                for (let index = activeGroups.length - 1; index >= 0; index--) {
+                    if (activeGroups[index].riders.some(
+                        rider => rider.id === cancellation.requestId
+                    )) {
+                        activeGroups.splice(index, 1);
+                    }
+                }
+
+                if (!result.success) {
+                    recordEvent(state, "request_cancellation_ignored", {
+                        requestId: cancellation.requestId,
+                        reason: result.reason
+                    });
+                }
             }
 
             // 6. Remember current group IDs.
@@ -1261,6 +1688,7 @@ function runSimulation({
                     state.activeTrips.size > 0 ||
                     state.waitingPool.length > 0 ||
                     pendingOffers.size > 0 ||
+                    nextCancellationIndex < sortedCancellations.length ||
                     nextRequestIndex < sortedRequests.length;
 
                 drainLimitReached = unfinished;
@@ -1336,6 +1764,7 @@ function runSimulation({
 
             const fullyDrained = now >= durationMs &&
                 nextRequestIndex === sortedRequests.length &&
+                nextCancellationIndex === sortedCancellations.length &&
                 state.activeGroups.size === 0 &&
                 state.activeTrips.size === 0 &&
                 state.waitingPool.length === 0 &&
@@ -1394,5 +1823,6 @@ module.exports = {
     getOfferOutcome,
     getNextDispatchAttemptAt,
     recordDissolvedGroups,
+    cancelRequest,
     runSimulation
 };

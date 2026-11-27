@@ -49,6 +49,9 @@ const DEFAULT_CONFIG = {
     radiiKm: [1, 2, 4, 8],
     minEligibleDrivers: 2,
     topK: 3,
+    batchAssignment: true,
+    groupAgeWeight: 30,
+    idleWeight: 0,
 
     // Ranking and ETA
     assumedSpeedKmh: 20,
@@ -56,7 +59,15 @@ const DEFAULT_CONFIG = {
     weights: {
         eta: 0.8,
         capacityFit: 0.2
-    }
+    },
+
+    // Optional ETA providers and graph shortlisting
+    etaProvider: null,
+    graphEtaProvider: null,
+    graphShortlistK: null,
+    graphGroupRouteChecks: false,
+    maxRoadPickupDistanceKm: null,
+    maxGraphGroupRouteKm: null
 };
 
 function createSimulatorConfig(overrides = {}) {
@@ -294,6 +305,44 @@ function createSimulatorConfig(overrides = {}) {
         throw new RangeError(
             "Invalid dispatch limits"
         );
+    }
+    if (typeof cfg.batchAssignment !== "boolean") {
+        throw new TypeError("batchAssignment must be a boolean");
+    }
+    for (const key of ["groupAgeWeight", "idleWeight"]) {
+        if (!Number.isFinite(cfg[key]) || cfg[key] < 0) {
+            throw new RangeError(`Invalid ${key}`);
+        }
+    }
+
+    for (const key of ["maxRoadPickupDistanceKm", "maxGraphGroupRouteKm"]) {
+        if (
+            cfg[key] !== undefined &&
+            cfg[key] !== null &&
+            (!Number.isFinite(cfg[key]) || cfg[key] < 0)
+        ) {
+            throw new RangeError(`Invalid ${key}`);
+        }
+    }
+
+    if (
+        (cfg.maxRoadPickupDistanceKm != null ||
+            cfg.maxGraphGroupRouteKm != null) &&
+        !cfg.graphEtaProvider
+    ) {
+        throw new TypeError("Graph ETA provider is required for graph-distance constraints");
+    }
+    if (
+        cfg.graphShortlistK != null &&
+        (!Number.isInteger(cfg.graphShortlistK) || cfg.graphShortlistK < 1)
+    ) {
+        throw new RangeError("graphShortlistK must be a positive integer");
+    }
+    if (typeof cfg.graphGroupRouteChecks !== "boolean") {
+        throw new TypeError("graphGroupRouteChecks must be a boolean");
+    }
+    if (cfg.graphGroupRouteChecks && !cfg.graphEtaProvider) {
+        throw new TypeError("Graph ETA provider is required for graph group feasibility");
     }
 
     // 11. ETA and ranking

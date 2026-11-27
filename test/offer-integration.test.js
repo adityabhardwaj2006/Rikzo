@@ -35,9 +35,13 @@ test("rejected driver is excluded until cooldown expires", () => {
     const groupOfferStates = new Map();
 
     const h3Index = {
-        candidateSearch() {
+        insert() {},
+        remove() { return false; },
+        move() { return false; },
+        candidatesWithin() {
             return {
-                cells: ["cell-1"],
+                regionsVisited: 1,
+                candidatesScanned: 2,
                 candidateIds: ["D101", "D102"]
             };
         }

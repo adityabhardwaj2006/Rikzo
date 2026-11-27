@@ -16,11 +16,18 @@
   "main": "app.js",
   "scripts": {
     "test": "node --test",
-    "baselines": "node scripts/run-baselines.js"
+    "baselines": "node scripts/run-baselines.js",
+    "phase3-benchmark": "node scripts/phase3-routing-benchmark.js",
+    "phase3-osm-experiments": "node scripts/run-phase3-osm-experiments.js",
+    "phase4-experiments": "node scripts/run-phase4-experiments.js",
+    "phase5-spatial-benchmarks": "node scripts/run-spatial-index-benchmarks.js"
   },
   "dependencies": {
     "express": "^5.3.0",
     "h3-js": "^4.5.0",
     "nodemon": "^3.1.14"
+  },
+  "devDependencies": {
+    "rbush": "^4.0.1"
   }
 }

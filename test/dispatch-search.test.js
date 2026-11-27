@@ -136,9 +136,13 @@ test("tracks the largest searched disk across radius expansions", () => {
     const cellCounts = [7, 19, 37];
     let searchCount = 0;
     const h3Index = {
-        candidateSearch() {
+        insert() {},
+        remove() { return false; },
+        move() { return false; },
+        candidatesWithin() {
             return {
-                cellCount: cellCounts[searchCount++],
+                regionsVisited: cellCounts[searchCount++],
+                candidatesScanned: 0,
                 candidateIds: []
             };
         }

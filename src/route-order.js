@@ -30,7 +30,71 @@ function getPermutations(riders){
 }
 
 
-function bestDropRoute(hub, riders) {
+function isGraphRouteFeasible(hub, route, riders, graphEtaProvider, options = {}) {
+    if (!graphEtaProvider || typeof graphEtaProvider.estimate !== "function") {
+        throw new TypeError("Invalid graph ETA provider");
+    }
+
+    const onboard = new Set();
+    const inVehicleDistances = new Map(riders.map(rider => [rider, 0]));
+    const directRoadDistances = new Map();
+    const events = [
+        ...route.pickupOrder.map(rider => ({ rider, location: rider.pickup, pickup: true })),
+        ...route.order.map(rider => ({ rider, location: rider.dropoff, pickup: false }))
+    ];
+    let current = hub;
+    let totalRoadDistanceKm = 0;
+
+    for (const event of events) {
+        const leg = graphEtaProvider.estimate(current, event.location, {
+            includeRoute: false,
+            objective: "distance"
+        });
+        if (!leg.found) return false;
+        const distanceKm = leg.distanceKm;
+        if (!Number.isFinite(distanceKm) || distanceKm < 0) {
+            throw new TypeError("Graph ETA provider returned invalid route distance");
+        }
+        for (const rider of onboard) {
+            inVehicleDistances.set(
+                rider,
+                inVehicleDistances.get(rider) + distanceKm
+            );
+        }
+        totalRoadDistanceKm += distanceKm;
+        current = event.location;
+        if (event.pickup) {
+            onboard.add(event.rider);
+            const directLeg = graphEtaProvider.estimate(
+                event.rider.pickup,
+                event.rider.dropoff,
+                { includeRoute: false, objective: "distance" }
+            );
+            if (!directLeg.found) return false;
+            directRoadDistances.set(event.rider, directLeg.distanceKm);
+        } else {
+            onboard.delete(event.rider);
+        }
+    }
+
+    if (
+        Number.isFinite(options.maxGraphGroupRouteKm) &&
+        totalRoadDistanceKm > options.maxGraphGroupRouteKm
+    ) {
+        return false;
+    }
+
+    for (const rider of riders) {
+        const directDistance = directRoadDistances.get(rider);
+        const maximumDistance = DETOUR_FACTOR * directDistance + DETOUR_ALLOWANCE_KM;
+        if (inVehicleDistances.get(rider) > maximumDistance + 1e-9) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function bestDropRoute(hub, riders, options = {}) {
     if (!Array.isArray(riders)) {
         throw new TypeError("Riders must be an array");
     }
@@ -46,6 +110,14 @@ function bestDropRoute(hub, riders) {
     haversineKm(hub.lat, hub.lng, hub.lat, hub.lng);
 
     const directDistances = new Map();
+    const graphChecksEnabled = Boolean(
+        options.graphEtaProvider &&
+        (
+            options.graphGroupRouteChecks === true ||
+            Number.isFinite(options.maxGraphGroupRouteKm)
+        )
+    );
+    const legalRoutes = [];
 
     for (const rider of riders) {
         if (
@@ -161,7 +233,30 @@ function bestDropRoute(hub, riders) {
                     totalDistance
                 };
             }
+            if (legal && graphChecksEnabled) {
+                legalRoutes.push({
+                    pickupOrder: [...pickupOrder],
+                    order: [...dropOrder],
+                    totalDistance
+                });
+            }
         }
+    }
+
+    if (graphChecksEnabled) {
+        legalRoutes.sort((a, b) => a.totalDistance - b.totalDistance);
+        for (const route of legalRoutes) {
+            if (isGraphRouteFeasible(
+                hub,
+                route,
+                riders,
+                options.graphEtaProvider,
+                options
+            )) {
+                return route;
+            }
+        }
+        return null;
     }
 
     return bestRoute;
@@ -175,7 +270,8 @@ function bestDropOrder(hub,riders){
 
 module.exports = {
     bestDropOrder,
-    bestDropRoute
+    bestDropRoute,
+    isGraphRouteFeasible
 };
 
 

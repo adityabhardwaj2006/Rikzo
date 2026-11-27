@@ -263,6 +263,21 @@ class H3DriverIndex {
             { includeCells: false }
         ).candidateIds;
     }
+
+    candidatesWithin(lat, lng, radiusKm) {
+        const search = this.candidateSearch(
+            lat,
+            lng,
+            radiusKm,
+            { includeCells: false }
+        );
+
+        return {
+            candidateIds: search.candidateIds,
+            regionsVisited: search.cellCount,
+            candidatesScanned: search.candidateIds.length
+        };
+    }
 }
 
 module.exports = {

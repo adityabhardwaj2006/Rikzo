@@ -53,6 +53,16 @@ function dispatchGroup(registry, group, now, cfg) {
             }
         }
     }
+    if (
+        cfg.excludedDriverIds !== undefined &&
+        !(cfg.excludedDriverIds instanceof Set) &&
+        !Array.isArray(cfg.excludedDriverIds)
+    ) {
+        throw new TypeError("Invalid excluded driver IDs");
+    }
+    for (const driverId of cfg.excludedDriverIds ?? []) {
+        activeExcludedDriverIds.add(driverId);
+    }
 
     // 3. Search for eligible nearby drivers.
     const searchResult = searchWithExpansion(
@@ -79,7 +89,8 @@ function dispatchGroup(registry, group, now, cfg) {
                 rawScanned: searchResult.rawScanned,
                 eligible: searchResult.eligible,
                 ranked: 0,
-                rejectedBy: searchResult.rejectedBy
+                rejectedBy: searchResult.rejectedBy,
+                graphDistance: searchResult.graphDistance
             }
         };
     }
@@ -93,6 +104,23 @@ function dispatchGroup(registry, group, now, cfg) {
         if (driver) {
             candidateDrivers.push(driver);
         }
+    }
+
+    if (candidateDrivers.length === 0) {
+        return {
+            status: "no_driver",
+            groupId: groupId ?? null,
+            offers: [],
+            diagnostics: {
+                radiusUsedKm: searchResult.radiusUsedKm,
+                cellsVisited: searchResult.cellsVisited,
+                rawScanned: searchResult.rawScanned,
+                eligible: searchResult.eligible,
+                ranked: 0,
+                rejectedBy: searchResult.rejectedBy,
+                graphDistance: searchResult.graphDistance
+            }
+        };
     }
 
     // 6. Rank eligible drivers.
@@ -111,10 +139,14 @@ function dispatchGroup(registry, group, now, cfg) {
     }
 
     // 7. Select top K.
-    const offers = rankedDrivers.slice(0, cfg.topK);
+    const routableRankedDrivers = rankedDrivers.filter(driver =>
+        driver.graphEtaSec !== Infinity
+    );
+    const offers = routableRankedDrivers.slice(0, cfg.topK);
+    const graphEtaDiagnostics = rankedDrivers.graphEtaDiagnostics ?? null;
 
     return {
-        status: "ok",
+        status: offers.length > 0 ? "ok" : "no_driver",
         groupId: groupId ?? null,
         offers,
         diagnostics: {
@@ -123,7 +155,9 @@ function dispatchGroup(registry, group, now, cfg) {
             rawScanned: searchResult.rawScanned,
             eligible: searchResult.eligible,
             ranked: rankedDrivers.length,
-            rejectedBy: searchResult.rejectedBy
+            rejectedBy: searchResult.rejectedBy,
+            graphEta: graphEtaDiagnostics,
+            graphDistance: searchResult.graphDistance
         }
     };
 }
@@ -159,6 +193,16 @@ function dispatchNearestGroup(registry, group, now, cfg, searchMode) {
                 excludedDriverIds.add(driverId);
             }
         }
+    }
+    if (
+        cfg.excludedDriverIds !== undefined &&
+        !(cfg.excludedDriverIds instanceof Set) &&
+        !Array.isArray(cfg.excludedDriverIds)
+    ) {
+        throw new TypeError("Invalid excluded driver IDs");
+    }
+    for (const driverId of cfg.excludedDriverIds ?? []) {
+        excludedDriverIds.add(driverId);
     }
 
     const eligible = searchMode === "grid"

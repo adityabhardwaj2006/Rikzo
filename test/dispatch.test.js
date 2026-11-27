@@ -60,13 +60,17 @@ function createTestDriver(id, lat, lng, capacity = 2) {
     };
 }
 
-// Fake H3 index.
+// Fake spatial index.
 // It returns the registered driver IDs as candidates.
 function createFakeH3Index(ids) {
     return {
-        candidateSearch() {
+        insert() {},
+        remove() { return false; },
+        move() { return false; },
+        candidatesWithin() {
             return {
-                cells: ["cell-1", "cell-2"],
+                regionsVisited: 2,
+                candidatesScanned: ids.length,
                 candidateIds: [...ids]
             };
         }
