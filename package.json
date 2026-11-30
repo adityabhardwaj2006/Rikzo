@@ -15,7 +15,11 @@
   "type": "commonjs",
   "main": "app.js",
   "scripts": {
-    "test": "node --test",
+    "test": "node --test test/*.test.js",
+    "backend:install": "npm install --prefix backend",
+    "backend": "npm start --prefix backend",
+    "backend:test": "npm test --prefix backend",
+    "backend:test:integration": "npm run test:integration --prefix backend",
     "baselines": "node scripts/run-baselines.js",
     "phase3-benchmark": "node scripts/phase3-routing-benchmark.js",
     "phase3-osm-experiments": "node scripts/run-phase3-osm-experiments.js",

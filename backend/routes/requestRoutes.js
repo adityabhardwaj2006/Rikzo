@@ -1,0 +1,13 @@
+const router = require("express").Router();
+const asyncHandler = require("../middleware/asyncHandler");
+const { authenticate, authorize } = require("../middleware/auth");
+const c = require("../controllers/requestController");
+
+router.use(authenticate);
+router.post("/", authorize("passenger"), asyncHandler(c.createRequest));
+router.get("/:id", authorize("passenger"), asyncHandler(c.getRequest));
+router.post("/:id/cancel", authorize("passenger"), asyncHandler(c.cancelRequest));
+router.get("/:id/group", authorize("passenger"), asyncHandler(c.getGroup));
+router.get("/trips/:id", authorize("passenger"), asyncHandler(c.getTrip));
+
+module.exports = router;
