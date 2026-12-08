@@ -39,9 +39,11 @@ async function reject(req, res) {
   req.app.locals.engineService?.emitToGroup(group, "offer:rejected", {
     offerId: String(offer._id), groupId: String(offer.group), driverId: String(driver._id)
   });
-  setImmediate(() => req.app.locals.engineService?.processPending().catch(error =>
-    console.error(`Engine redispatch after offer rejection failed: ${error.message}`)
-  ));
+  if (req.app.locals.engineService?.autoDispatchEnabled) {
+    setImmediate(() => req.app.locals.engineService.processPending().catch(error =>
+      console.error(`Engine redispatch after offer rejection failed: ${error.message}`)
+    ));
+  }
   return res.json(rejected);
 }
 

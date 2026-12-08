@@ -87,21 +87,13 @@ function registerSockets(httpServer, registry, engineService = null) {
         const driver = await Driver.findOne({ user: socket.user._id });
         if (!driver) return socket.emit("error", { message: "Driver not found" });
         const updatedDriver = await updateDriverLocation(driver, lat, lng, now, 1000);
-        const updated = updatedDriver.location;
         registry.upsert(updatedDriver);
-        engineService?.processPending().catch(error => console.error(`Engine dispatch after socket location failed: ${error.message}`));
-        const locationEvent = { driverId: String(driver._id), lat: updated.lat, lng: updated.lng };
-        if (updatedDriver.reservationGroupId) {
-          const group = await Group.findById(updatedDriver.reservationGroupId);
-          if (group) engineService?.emitToGroup(group, "driver:location", locationEvent);
-          const trip = await Trip.findOne({
-            group: updatedDriver.reservationGroupId,
-            state: { $in: ["started", "in_progress"] }
-          }).select("_id");
-          if (trip) io.to(`trip:${trip._id}`).emit("driver:location", locationEvent);
-        } else {
-          io.to(`vehicle:${driver._id}`).emit("driver:location", locationEvent);
+        if (engineService?.autoDispatchEnabled) {
+          engineService.processPending().catch(error =>
+            console.error(`Engine dispatch after socket location failed: ${error.message}`)
+          );
         }
+        await engineService?.emitDriverLocation(updatedDriver, updatedDriver.location);
       } catch (error) {
         socket.emit("error", { message: error.statusCode ? error.message : "Invalid location update" });
       }

@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const mongoose = require("mongoose");
 const { MongoMemoryReplSet } = require("mongodb-memory-server");
 const request = require("supertest");
+const User = require("../models/User");
 const Driver = require("../models/Driver");
 const RideRequest = require("../models/RideRequest");
 const Group = require("../models/Group");
@@ -25,6 +26,24 @@ test.before(async () => {
 test.after(async () => {
   await mongoose.disconnect();
   await replicaSet.stop();
+});
+
+test("development enables automatic dispatch by default but supports the manual override", () => {
+  const previousNodeEnv = process.env.NODE_ENV;
+  const previousAutoDispatch = process.env.RIKZO_AUTO_DISPATCH_ENABLED;
+  try {
+    process.env.NODE_ENV = "development";
+    delete process.env.RIKZO_AUTO_DISPATCH_ENABLED;
+    assert.equal(new EngineService({ registry: new DriverRegistry() }).autoDispatchEnabled, true);
+
+    process.env.RIKZO_AUTO_DISPATCH_ENABLED = "false";
+    assert.equal(new EngineService({ registry: new DriverRegistry() }).autoDispatchEnabled, false);
+  } finally {
+    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousNodeEnv;
+    if (previousAutoDispatch === undefined) delete process.env.RIKZO_AUTO_DISPATCH_ENABLED;
+    else process.env.RIKZO_AUTO_DISPATCH_ENABLED = previousAutoDispatch;
+  }
 });
 
 test("engine routes passenger and driver API workflows through grouping, ETA, batch assignment, and trip lifecycle", async () => {
@@ -222,4 +241,239 @@ test("engine routes passenger and driver API workflows through grouping, ETA, ba
   assert.equal(metrics.body.dispatchedGroups, 1);
   engine.stopScheduler();
   assert.equal(drivers.length, 2);
+});
+
+test("shared requests seed nearby simulated riders and H3-indexed drivers for automatic assignment", async () => {
+  await RideRequest.updateMany({ state: "pending" }, { $set: { state: "cancelled" } });
+  await Group.updateMany({ state: "offering" }, { $set: { state: "dissolved" } });
+  await Offer.updateMany({ state: "pending" }, { $set: { state: "cancelled" } });
+  await Driver.updateMany(
+    { isSimulation: { $ne: true } },
+    { $set: { status: "offline", reservationGroupId: null } }
+  );
+  const registry = new DriverRegistry();
+  const socketEvents = [];
+  const io = {
+    to(room) {
+      return {
+        emit(event, payload) {
+          socketEvents.push({ room, event, payload });
+        }
+      };
+    }
+  };
+  const engine = new EngineService({ registry, io, simulationEnabled: true });
+  const app = createApp({ engineService: engine });
+  const passenger = await request(app).post("/api/auth/register").send({
+    name: "Simulation Workflow Passenger",
+    email: "simulation-workflow-passenger@example.test",
+    password: "Simulation-Pass-123!",
+    role: "passenger"
+  });
+  assert.equal(passenger.status, 201);
+  const manualPassenger = await request(app).post("/api/auth/register").send({
+    name: "Manual Simulation Passenger",
+    email: "manual-simulation-passenger@example.test",
+    password: "Simulation-Pass-123!",
+    role: "passenger"
+  });
+  assert.equal(manualPassenger.status, 201);
+  const manualRequest = await RideRequest.create({
+    passenger: manualPassenger.body.user.id,
+    pickup: { lat: 28.6139, lng: 77.209 },
+    dropoff: { lat: 28.595, lng: 77.225 },
+    passengers: 1,
+    share: true,
+    idempotencyKey: "manual-simulation-request"
+  });
+
+  const created = await request(app).post("/api/requests")
+    .set("Authorization", `Bearer ${passenger.body.token}`)
+    .set("Idempotency-Key", "simulation-workflow-request")
+    .send({
+      pickup: { lat: 28.6139, lng: 77.209 },
+      dropoff: { lat: 28.595, lng: 77.225 },
+      passengers: 1,
+      share: true,
+      promoCode: "booknew",
+      fallbackChoice: "wait"
+    });
+  assert.equal(created.status, 201);
+
+  const sourceRequest = await RideRequest.findById(created.body._id);
+  await engine.seedSimulationPopulation(sourceRequest);
+  assert.equal((await RideRequest.findById(sourceRequest._id)).state, "pending");
+  await engine.processPending();
+
+  const simulatedRequests = await RideRequest.find({
+    simulationSourceRequest: sourceRequest._id
+  });
+  const simulatedDrivers = await Driver.find({
+    simulationSourceRequest: sourceRequest._id
+  });
+  assert.ok(simulatedRequests.length >= 1 && simulatedRequests.length <= 2);
+  assert.ok(simulatedRequests.every(request => request.passengers === 1 || request.passengers === 2));
+  assert.equal(simulatedDrivers.length, 4);
+  assert.ok(simulatedDrivers.every(driver => driver.isSimulation));
+  assert.ok(simulatedDrivers.every(driver => registry.spatialIndex.driverToCell.has(String(driver._id))));
+
+  const group = await Group.findOne({ requests: sourceRequest._id });
+  assert.ok(group);
+  assert.ok(group.requests.length >= 3);
+  assert.ok(group.requests.some(id => String(id) === String(manualRequest._id)));
+  const groupRequests = await RideRequest.find({ _id: { $in: group.requests } });
+  const groupPassengerCount = groupRequests.reduce((total, requestDoc) => total + requestDoc.passengers, 0);
+  assert.ok(groupPassengerCount >= 3 && groupPassengerCount <= 4);
+  assert.equal(group.state, "trip");
+  assert.ok(simulatedDrivers.some(driver =>
+    String(driver._id) === String(group.driver)
+  ));
+  const acceptedOffer = await Offer.findOne({ group: group._id });
+  assert.equal(acceptedOffer.state, "accepted");
+  assert.equal(
+    await RideRequest.countDocuments({ _id: { $in: group.requests }, state: "started" }),
+    group.requests.length
+  );
+  const trip = await Trip.findOne({ group: group._id });
+  assert.equal(trip.state, "started");
+  assert.ok(trip.fareSummaries.some(summary =>
+    String(summary.requestId) === String(sourceRequest._id) &&
+    summary.promoCode === "BOOKNEW" &&
+    summary.discountRate === 0.2
+  ));
+  const passengerTrip = await request(app).get(`/api/requests/trips/${trip._id}`)
+    .set("Authorization", `Bearer ${passenger.body.token}`);
+  assert.equal(passengerTrip.status, 200);
+  assert.equal(passengerTrip.body.fareSummary.promoCode, "BOOKNEW");
+  assert.equal("fareSummaries" in passengerTrip.body, false);
+
+  await engine.advanceTrips(Date.now() + 3000);
+  assert.ok(socketEvents.some(event => event.event === "trip:updated"));
+  assert.ok(socketEvents.some(event => event.event === "driver:location"));
+  await engine.advanceTrips(trip.expectedEndAt.getTime() + 1);
+  assert.ok(socketEvents.some(event =>
+    event.event === "trip:completed" &&
+    event.payload.state === "completed"
+  ));
+  const completedTrip = await Trip.findById(trip._id);
+  assert.equal(completedTrip.state, "completed");
+  assert.ok(completedTrip.fareSummaries.find(summary =>
+    String(summary.requestId) === String(sourceRequest._id)
+  ).totalFare > 0);
+});
+
+test("manual dispatch waits for the driver trigger and prefers real drivers over simulated fallback", async () => {
+  await RideRequest.updateMany({ state: "pending" }, { $set: { state: "cancelled" } });
+  await Group.updateMany({ state: "offering" }, { $set: { state: "dissolved" } });
+  await Offer.updateMany({ state: "pending" }, { $set: { state: "cancelled" } });
+  await Driver.updateMany(
+    { isSimulation: { $ne: true } },
+    { $set: { status: "offline", reservationGroupId: null } }
+  );
+  const socketEvents = [];
+  const io = {
+    to(room) {
+      return {
+        emit(event, payload) {
+          socketEvents.push({ room, event, payload });
+        }
+      };
+    }
+  };
+  const engine = new EngineService({
+    registry: new DriverRegistry(),
+    io,
+    simulationEnabled: true,
+    autoDispatchEnabled: false
+  });
+  const app = createApp({ engineService: engine });
+  const driverResponse = await request(app).post("/api/auth/register").send({
+    name: "Priority Real Driver",
+    email: "priority-real-driver@example.test",
+    password: "Priority-Driver-123!",
+    role: "driver",
+    vehicleNumber: "PRIORITY-REAL",
+    capacity: 4
+  });
+  assert.equal(driverResponse.status, 201);
+  const driverToken = driverResponse.body.token;
+  const driverId = await Driver.findOne({ vehicleNumber: "PRIORITY-REAL" }).then(driver => driver._id);
+  assert.equal((await request(app).put("/api/drivers/location")
+    .set("Authorization", `Bearer ${driverToken}`)
+    .send({ lat: 28.6139, lng: 77.209 })).status, 200);
+  assert.equal((await request(app).put("/api/drivers/availability")
+    .set("Authorization", `Bearer ${driverToken}`)
+    .send({ status: "available" })).status, 200);
+
+  const passengerResponse = await request(app).post("/api/auth/register").send({
+    name: "Priority Workflow Passenger",
+    email: "priority-workflow-passenger@example.test",
+    password: "Priority-Pass-123!",
+    role: "passenger"
+  });
+  assert.equal(passengerResponse.status, 201);
+  const created = await request(app).post("/api/requests")
+    .set("Authorization", `Bearer ${passengerResponse.body.token}`)
+    .set("Idempotency-Key", "priority-workflow-request")
+    .send({
+      pickup: { lat: 28.6139, lng: 77.209 },
+      dropoff: { lat: 28.595, lng: 77.225 },
+      passengers: 1,
+      share: true
+    });
+  assert.equal(created.status, 201);
+  const sourceRequest = await RideRequest.findById(created.body._id);
+  await engine.seedSimulationPopulation(sourceRequest);
+  assert.equal((await RideRequest.findById(sourceRequest._id)).state, "pending");
+
+  const matchingStatus = await request(app).get(`/api/requests/${sourceRequest._id}/matching`)
+    .set("Authorization", `Bearer ${passengerResponse.body.token}`);
+  assert.equal(matchingStatus.status, 200);
+  assert.equal(matchingStatus.body.phase, "awaiting_driver_dispatch");
+  assert.ok(matchingStatus.body.simulation.dummyRidersCreated >= 1);
+  assert.ok(matchingStatus.body.simulation.dummyRidersCreated <= 2);
+  assert.equal(matchingStatus.body.simulation.availableNearbySimulatedDrivers, 4);
+  assert.equal(matchingStatus.body.matchingAttempts, 0);
+
+  const otherPassenger = await request(app).post("/api/auth/register").send({
+    name: "Other Passenger",
+    email: "other-priority-workflow-passenger@example.test",
+    password: "Priority-Pass-123!",
+    role: "passenger"
+  });
+  assert.equal(otherPassenger.status, 201);
+  const hiddenMatchingStatus = await request(app)
+    .get(`/api/requests/${sourceRequest._id}/matching`)
+    .set("Authorization", `Bearer ${otherPassenger.body.token}`);
+  assert.equal(hiddenMatchingStatus.status, 404);
+
+  const dispatch = await request(app).post("/api/drivers/groups/form")
+    .set("Authorization", `Bearer ${driverToken}`);
+  assert.equal(dispatch.status, 200);
+  assert.equal(dispatch.body.offersCreated, 1);
+  const group = await Group.findOne({ requests: sourceRequest._id });
+  assert.ok(group);
+  const createdOffer = await Offer.findOne({ group: group._id });
+  assert.equal(createdOffer.state, "pending");
+  const offeredMatchingStatus = await request(app)
+    .get(`/api/requests/${sourceRequest._id}/matching`)
+    .set("Authorization", `Bearer ${passengerResponse.body.token}`);
+  assert.equal(offeredMatchingStatus.body.phase, "driver_offer_pending");
+  assert.ok(offeredMatchingStatus.body.matchingAttempts > 0);
+  assert.equal(offeredMatchingStatus.body.group.id, String(group._id));
+  const assignedDriver = await Driver.findById(createdOffer.driver);
+  assert.equal(assignedDriver.isSimulation, false);
+  assert.equal(String(assignedDriver._id), String(driverId));
+  assert.ok(socketEvents.some(event => event.event === "offer:received"));
+
+  assert.equal((await request(app).post(`/api/drivers/offers/${createdOffer._id}/accept`)
+    .set("Authorization", `Bearer ${driverToken}`)).status, 200);
+  const started = await request(app).post(`/api/drivers/trips/${group._id}/start`)
+    .set("Authorization", `Bearer ${driverToken}`);
+  assert.equal(started.status, 200);
+  assert.equal(started.body.state, "started");
+  const inProgressStatus = await request(app)
+    .get(`/api/requests/${sourceRequest._id}/matching`)
+    .set("Authorization", `Bearer ${passengerResponse.body.token}`);
+  assert.equal(inProgressStatus.body.phase, "trip_in_progress");
 });

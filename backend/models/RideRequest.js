@@ -6,6 +6,12 @@ const rideRequestSchema = new mongoose.Schema({
   dropoff: { lat: Number, lng: Number, address: String },
   passengers: { type: Number, min: 1, max: 2, default: 1 },
   share: { type: Boolean, default: false },
+  promoCode: { type: String, enum: ["BOOKNEW"], default: null },
+  isSimulation: { type: Boolean, default: false, index: true },
+  simulationSourceRequest: { type: mongoose.Schema.Types.ObjectId, ref: "RideRequest" },
+  simulationSeededAt: { type: Date, select: false },
+  matchingAttempts: { type: Number, min: 0, default: 0 },
+  lastMatchingAttemptAt: Date,
   fallbackChoice: { type: String, enum: ["wait", "solo", "cancel"], default: "wait" },
   state: {
     type: String,

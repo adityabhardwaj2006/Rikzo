@@ -2,9 +2,26 @@ const mongoose = require("mongoose");
 const RideRequest = require("../models/RideRequest");
 const Idempotency = require("../models/Idempotency");
 const Group = require("../models/Group");
+const Offer = require("../models/Offer");
 const Trip = require("../models/Trip");
-const { assertCoordinates } = require("../utilities/coordinates");
+const Driver = require("../models/Driver");
+const { assertCoordinates, distanceKm } = require("../utilities/coordinates");
+const { groupCompatible } = require("../../src/grouping");
+const { toEngineRequest } = require("../services/engineAdapter");
 const { cancelRideRequest } = require("../services/assignmentService");
+
+function scheduleEngineProcessing(req, request) {
+  const engineService = req.app.locals.engineService;
+  if (!engineService) return;
+  setImmediate(async () => {
+    try {
+      await engineService.seedSimulationPopulation?.(request);
+      if (engineService.autoDispatchEnabled) await engineService.processPending();
+    } catch (error) {
+      console.error(`Engine request processing failed: ${error.message}`);
+    }
+  });
+}
 
 async function createRequest(req, res) {
   const key = req.header("Idempotency-Key");
@@ -13,9 +30,17 @@ async function createRequest(req, res) {
   const dropoff = assertCoordinates(req.body.dropoff?.lat, req.body.dropoff?.lng);
   const passengers = Number(req.body.passengers || 1);
   if (!Number.isInteger(passengers) || passengers < 1 || passengers > 2) return res.status(400).json({ error: "Invalid passenger count" });
+  if (req.body.promoCode != null && typeof req.body.promoCode !== "string") {
+    return res.status(400).json({ error: "Invalid promo code" });
+  }
+  const promoCode = req.body.promoCode?.trim().toUpperCase() || null;
+  if (promoCode && promoCode !== "BOOKNEW") return res.status(400).json({ error: "Invalid promo code" });
 
   const existing = await Idempotency.findOne({ key, passenger: req.user._id }).populate("request");
-  if (existing) return res.status(200).json(existing.request);
+  if (existing) {
+    scheduleEngineProcessing(req, existing.request);
+    return res.status(200).json(existing.request);
+  }
 
   const session = await mongoose.startSession();
   let request;
@@ -27,6 +52,7 @@ async function createRequest(req, res) {
         dropoff: { ...dropoff, address: req.body.dropoff.address },
         passengers,
         share: Boolean(req.body.share),
+        promoCode,
         fallbackChoice: req.body.fallbackChoice || "wait",
         idempotencyKey: key
       }], { session }).then(rows => rows[0]);
@@ -35,17 +61,16 @@ async function createRequest(req, res) {
   } catch (error) {
     if (error.code === 11000) {
       const raced = await Idempotency.findOne({ key, passenger: req.user._id }).populate("request");
-      if (raced) return res.status(200).json(raced.request);
+      if (raced) {
+        scheduleEngineProcessing(req, raced.request);
+        return res.status(200).json(raced.request);
+      }
     }
     throw error;
   } finally {
     await session.endSession();
   }
-  if (req.app.locals.engineService) {
-    setImmediate(() => req.app.locals.engineService.processPending().catch(error =>
-      console.error(`Engine request processing failed: ${error.message}`)
-    ));
-  }
+  scheduleEngineProcessing(req, request);
   return res.status(201).json(request);
 }
 
@@ -53,6 +78,124 @@ async function getRequest(req, res) {
   const request = await RideRequest.findOne({ _id: req.params.id, passenger: req.user._id });
   if (!request) return res.status(404).json({ error: "Request not found" });
   return res.json(request);
+}
+
+async function getMatchingStatus(req, res) {
+  const request = await RideRequest.findOne({
+    _id: req.params.id,
+    passenger: req.user._id
+  }).select("+simulationSeededAt");
+  if (!request) return res.status(404).json({ error: "Request not found" });
+
+  const engineService = req.app.locals.engineService;
+  const [group, simulatedRiderCount, availableDrivers, pendingRequests] = await Promise.all([
+    request.group ? Group.findById(request.group) : null,
+    RideRequest.countDocuments({
+      simulationSourceRequest: request._id,
+      isSimulation: true
+    }),
+    Driver.find({
+      status: "available",
+      "location.lat": { $ne: null },
+      "location.lng": { $ne: null },
+      "location.heartbeatAt": { $gte: new Date(Date.now() - (engineService?.cfg.maxHeartbeatAgeMs || 60000)) }
+    }).select("isSimulation capacity location"),
+    RideRequest.find({ state: "pending", share: true })
+      .select("passenger pickup dropoff passengers createdAt")
+      .sort({ createdAt: 1 })
+      .limit(100)
+  ]);
+  const offer = group
+    ? await Offer.findOne({ group: group._id }).sort({ createdAt: -1 })
+    : null;
+  const trip = request.trip ? await Trip.findById(request.trip) : null;
+  const compatiblePendingRequests = request.share ? pendingRequests.filter(candidate =>
+    String(candidate._id) !== String(request._id) &&
+    String(candidate.passenger) !== String(request.passenger) &&
+    groupCompatible([toEngineRequest(request), toEngineRequest(candidate)])
+  ).length : 0;
+  const nearbyDrivers = availableDrivers.filter(driver =>
+    driver.capacity >= request.passengers &&
+    distanceKm(request.pickup, driver.location) <=
+      Math.max(...(engineService?.cfg.radiiKm || [1, 2, 4, 8]))
+  );
+
+  let phase;
+  if (!engineService) {
+    phase = "engine_unavailable";
+  } else if (trip?.state === "completed" || request.state === "completed") {
+    phase = "completed";
+  } else if (trip && ["started", "in_progress"].includes(trip.state)) {
+    phase = "trip_in_progress";
+  } else if (request.state === "cancelled" || request.state === "expired") {
+    phase = request.state;
+  } else if (group?.state === "offering") {
+    phase = "group_formed";
+  } else if (group?.state === "claimed" && offer?.state === "pending") {
+    phase = "driver_offer_pending";
+  } else if (group?.state === "claimed" && offer?.state === "accepted") {
+    phase = "driver_assigned";
+  } else if (request.state === "pending" && !engineService.autoDispatchEnabled) {
+    phase = "awaiting_driver_dispatch";
+  } else if (request.matchingAttempts > 0) {
+    phase = "searching_for_group";
+  } else {
+    phase = "queued_for_matching";
+  }
+
+  const explanations = {
+    engine_unavailable: "The matching engine is not attached to this API process.",
+    awaiting_driver_dispatch: "The request and simulated agents are ready; waiting for a driver to trigger dispatch.",
+    queued_for_matching: "The request is queued for the automatic matching scheduler.",
+    searching_for_group: "The matching engine has checked the pending rider pool; no group has been formed yet.",
+    group_formed: "Compatible riders are grouped; the engine is looking for a driver.",
+    driver_offer_pending: "A driver offer was created and is waiting for acceptance.",
+    driver_assigned: "The driver accepted the offer; the trip can be started.",
+    trip_in_progress: "The trip is in progress.",
+    completed: "The trip is completed.",
+    cancelled: "The request was cancelled.",
+    expired: "The request expired."
+  };
+
+  return res.json({
+    requestId: String(request._id),
+    requestState: request.state,
+    phase,
+    explanation: explanations[phase],
+    dispatchMode: engineService?.autoDispatchEnabled ? "automatic" : "manual",
+    matchingAttempts: request.matchingAttempts || 0,
+    lastMatchingAttemptAt: request.lastMatchingAttemptAt || null,
+    simulation: {
+      enabled: Boolean(engineService?.simulationEnabled),
+      seeded: Boolean(request.simulationSeededAt),
+      dummyRidersCreated: simulatedRiderCount,
+      availableNearbyDrivers: nearbyDrivers.length,
+      availableNearbySimulatedDrivers: nearbyDrivers.filter(driver => driver.isSimulation).length
+    },
+    candidatePool: {
+      pendingSharedRequests: pendingRequests.length,
+      compatiblePendingRequests
+    },
+    group: group ? {
+      id: String(group._id),
+      state: group.state,
+      memberCount: group.requests.length,
+      driverId: group.driver ? String(group.driver) : null
+    } : null,
+    offer: offer ? {
+      state: offer.state,
+      expiresAt: offer.expiresAt
+    } : null,
+    trip: trip ? {
+      id: String(trip._id),
+      state: trip.state,
+      speedKmh: trip.speedKmh,
+      totalDistanceKm: trip.totalDistanceKm,
+      distanceTravelledKm: trip.distanceTravelledKm,
+      remainingDistanceKm: Math.max(0, trip.totalDistanceKm - trip.distanceTravelledKm),
+      expectedEndAt: trip.expectedEndAt
+    } : null
+  });
 }
 
 async function cancelRequest(req, res) {
@@ -66,7 +209,11 @@ async function getGroup(req, res) {
   const request = await RideRequest.findOne({ _id: req.params.id, passenger: req.user._id });
   if (!request) return res.status(404).json({ error: "Request not found" });
   if (!request.group) return res.status(404).json({ error: "Request is not in a group" });
-  return res.json(await Group.findById(request.group).populate("requests"));
+  const group = await Group.findById(request.group).populate({
+    path: "requests",
+    select: "passenger pickup dropoff passengers share state group trip createdAt"
+  });
+  return res.json(group);
 }
 
 async function getTrip(req, res) {
@@ -74,7 +221,11 @@ async function getTrip(req, res) {
   if (!trip) return res.status(404).json({ error: "Trip not found" });
   const request = await RideRequest.findOne({ trip: trip._id, passenger: req.user._id });
   if (!request) return res.status(403).json({ error: "Forbidden" });
-  return res.json(trip);
+  const response = trip.toObject();
+  response.fareSummary = (response.fareSummaries || [])
+    .find(summary => String(summary.requestId) === String(request._id)) || null;
+  delete response.fareSummaries;
+  return res.json(response);
 }
 
-module.exports = { createRequest, getRequest, cancelRequest, getGroup, getTrip };
+module.exports = { createRequest, getRequest, getMatchingStatus, cancelRequest, getGroup, getTrip };

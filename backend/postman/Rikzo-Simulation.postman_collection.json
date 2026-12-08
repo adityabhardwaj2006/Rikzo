@@ -1,0 +1,62 @@
+{
+  "info": {
+    "name": "Rikzo Location Simulation",
+    "description": "Start and restart process-local ride-pooling simulations. Uses only the backend's local OSM graph.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:4000" },
+    { "key": "simulationId", "value": "" }
+  ],
+  "item": [
+    {
+      "name": "Start simulation",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"userLocation\": { \"lat\": 28.6139, \"lng\": 77.209 },\n  \"driverCount\": 12,\n  \"passengerCount\": 8,\n  \"radiusKm\": 3,\n  \"seed\": 42\n}"
+        },
+        "url": {
+          "raw": "{{baseUrl}}/api/simulation/start",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "simulation", "start"]
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.response.code === 201) {",
+              "  pm.collectionVariables.set('simulationId', pm.response.json().simulationId);",
+              "}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Restart simulation with original seed and settings",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{}"
+        },
+        "url": {
+          "raw": "{{baseUrl}}/api/simulation/{{simulationId}}/restart",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "simulation", "{{simulationId}}", "restart"]
+        }
+      }
+    }
+  ]
+}

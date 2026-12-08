@@ -16,6 +16,7 @@ const { reserveOffer, rejectOffer, dissolveGroup, recoverOrphans } = require("..
 const { canJoinRoom } = require("../sockets/socketServer");
 const { updateDriverLocation } = require("../services/locationService");
 const { EngineService } = require("../services/engineService");
+const { calculateFareSummaries } = require("../services/fareService");
 
 let mongo;
 
@@ -46,6 +47,29 @@ test("health reports HTTP and MongoDB status", async () => {
 test("rejects invalid coordinates", () => {
   assert.throws(() => assertCoordinates(91, 0), /Invalid coordinates/);
   assert.throws(() => assertCoordinates(20, 181), /Invalid coordinates/);
+});
+
+test("fare summaries allocate distance by seats and apply BOOKNEW per booking", () => {
+  const previousBaseFare = process.env.RIKZO_BASE_FARE_INR;
+  const previousPerKmFare = process.env.RIKZO_PER_KM_FARE_INR;
+  process.env.RIKZO_BASE_FARE_INR = "25";
+  process.env.RIKZO_PER_KM_FARE_INR = "12";
+  try {
+    const [discounted, standard] = calculateFareSummaries([
+      { _id: "booking-1", passengers: 1, promoCode: "BOOKNEW" },
+      { _id: "booking-2", passengers: 1, promoCode: null }
+    ], 2);
+    assert.deepEqual(
+      { base: discounted.baseFare, distance: discounted.distanceFare, discount: discounted.discountAmount, total: discounted.totalFare },
+      { base: 25, distance: 12, discount: 7.4, total: 29.6 }
+    );
+    assert.equal(standard.totalFare, 37);
+  } finally {
+    if (previousBaseFare === undefined) delete process.env.RIKZO_BASE_FARE_INR;
+    else process.env.RIKZO_BASE_FARE_INR = previousBaseFare;
+    if (previousPerKmFare === undefined) delete process.env.RIKZO_PER_KM_FARE_INR;
+    else process.env.RIKZO_PER_KM_FARE_INR = previousPerKmFare;
+  }
 });
 
 test("registry rejects impossible location jumps", () => {

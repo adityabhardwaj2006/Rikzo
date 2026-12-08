@@ -28,7 +28,14 @@ async function waitHealth(port) {
 function startProcess(port) {
   const child = spawn(process.execPath, ["server.js"], {
     cwd: path.resolve(__dirname, ".."),
-    env: { ...process.env, MONGODB_URI: replset.getUri(), JWT_SECRET: "integration-test-secret", NODE_ENV: "test", PORT: String(port) },
+    env: {
+      ...process.env,
+      MONGODB_URI: replset.getUri(),
+      JWT_SECRET: "integration-test-secret",
+      NODE_ENV: "test",
+      RIKZO_AUTO_DISPATCH_ENABLED: "true",
+      PORT: String(port)
+    },
     stdio: ["ignore", "pipe", "pipe"]
   });
   processes.push(child);

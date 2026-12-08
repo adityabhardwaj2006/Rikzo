@@ -18,6 +18,19 @@ const tripSchema = new mongoose.Schema({
   passengerCount: Number,
   emptyDistanceKm: Number,
   distanceTravelledKm: { type: Number, default: 0 },
+  fareSummaries: [{
+    requestId: { type: mongoose.Schema.Types.ObjectId, ref: "RideRequest", required: true },
+    currency: { type: String, required: true },
+    distanceKm: { type: Number, required: true },
+    baseFare: { type: Number, required: true },
+    perKmRate: { type: Number, required: true },
+    distanceFare: { type: Number, required: true },
+    subtotal: { type: Number, required: true },
+    promoCode: { type: String, default: null },
+    discountRate: { type: Number, required: true },
+    discountAmount: { type: Number, required: true },
+    totalFare: { type: Number, required: true }
+  }],
   cancelReason: String
 }, { timestamps: true });
 

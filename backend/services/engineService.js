@@ -10,18 +10,31 @@ const { buildRoadGraph } = require("../../src/routing/osm-import.js");
 const { createGraphEta } = require("../../src/routing/graph-eta.js");
 const { calculateMetrics } = require("../../src/metrics.js");
 const { toEngineRequest, serializeRoute, restoreRoute } = require("./engineAdapter");
+const { seedSimulationPopulation } = require("./simulationService");
+const { DriverRegistry } = require("../registry/driverRegistry");
 const Driver = require("../models/Driver");
 const RideRequest = require("../models/RideRequest");
 const Group = require("../models/Group");
 const Offer = require("../models/Offer");
 const Trip = require("../models/Trip");
 const User = require("../models/User");
-const { advancePersistentTrip, rejectOffer } = require("./assignmentService");
+const { advancePersistentTrip, rejectOffer, reserveOffer, startTrip } = require("./assignmentService");
 
 class EngineService {
-  constructor({ registry, io = null }) {
+  constructor({
+    registry,
+    io = null,
+    autoDispatchEnabled = process.env.RIKZO_AUTO_DISPATCH_ENABLED === "true" ||
+      (process.env.NODE_ENV === "development" &&
+        process.env.RIKZO_AUTO_DISPATCH_ENABLED !== "false"),
+    simulationEnabled = process.env.RIKZO_SIMULATION_ENABLED === "true" ||
+      (!["production", "test"].includes(process.env.NODE_ENV) &&
+        process.env.RIKZO_SIMULATION_ENABLED !== "false")
+  }) {
     this.registry = registry;
     this.io = io;
+    this.autoDispatchEnabled = autoDispatchEnabled;
+    this.simulationEnabled = simulationEnabled;
     this.groupOfferStates = new Map();
     this.etaProvider = this.loadGraphEta();
     this.cfg = createSimulatorConfig({
@@ -31,6 +44,13 @@ class EngineService {
     });
     this.timer = null;
     this.pendingRun = null;
+  }
+
+  async seedSimulationPopulation(request) {
+    if (!this.simulationEnabled || request.isSimulation) {
+      return { riders: 0, drivers: 0 };
+    }
+    return seedSimulationPopulation(request);
   }
 
   loadGraphEta() {
@@ -56,6 +76,26 @@ class EngineService {
       this.io.to(`request:${requestId}`).emit(event, payload);
     }
     if (group.driver) this.io.to(`vehicle:${group.driver}`).emit(event, payload);
+  }
+
+  async emitDriverLocation(driver, location) {
+    if (!this.io) return;
+    const event = {
+      driverId: String(driver._id),
+      lat: location.lat,
+      lng: location.lng
+    };
+    if (driver.reservationGroupId) {
+      const group = await Group.findById(driver.reservationGroupId);
+      if (group) this.emitToGroup(group, "driver:location", event);
+      const trip = await Trip.findOne({
+        group: driver.reservationGroupId,
+        state: { $in: ["started", "in_progress"] }
+      }).select("_id");
+      if (trip) this.io.to(`trip:${trip._id}`).emit("driver:location", event);
+      return;
+    }
+    this.io.to(`vehicle:${driver._id}`).emit("driver:location", event);
   }
 
   engineCfg(overrides = {}) {
@@ -150,6 +190,26 @@ class EngineService {
     }
 
     const pending = await RideRequest.find({ ...passengerFilter, state: "pending", share: true }).sort({ createdAt: 1 }).limit(100);
+    const nowMatching = pending.filter(request =>
+      !request.lastMatchingAttemptAt ||
+      now - new Date(request.lastMatchingAttemptAt).getTime() >= 5000
+    );
+    if (nowMatching.length) {
+      await RideRequest.updateMany(
+        {
+          _id: { $in: nowMatching.map(request => request._id) },
+          state: "pending",
+          $or: [
+            { lastMatchingAttemptAt: { $exists: false } },
+            { lastMatchingAttemptAt: { $lte: new Date(now - 5000) } }
+          ]
+        },
+        {
+          $inc: { matchingAttempts: 1 },
+          $set: { lastMatchingAttemptAt: new Date(now) }
+        }
+      );
+    }
     const fallbackSolo = pending.filter(request =>
       request.fallbackChoice === "solo" &&
       now - new Date(request.createdAt).getTime() >= this.cfg.holdMaxSec * 1000
@@ -185,6 +245,15 @@ class EngineService {
 
   async dispatchOfferingGroups() {
     await this.refreshRegistry();
+    const simulatedDriverIds = new Set(
+      (await Driver.find({ isSimulation: true }).distinct("_id")).map(String)
+    );
+    const realRegistry = new DriverRegistry();
+    for (const driver of this.registry.values()) {
+      if (simulatedDriverIds.has(driver.id)) continue;
+      realRegistry.engine.add(driver);
+      realRegistry.spatialIndex.insert(driver);
+    }
     const groups = await Group.find({ state: "offering" }).sort({ createdAt: 1 }).limit(100);
     const candidates = [];
     for (const group of groups) {
@@ -192,12 +261,35 @@ class EngineService {
       if (!engineGroup) continue;
       const prior = await Offer.find({ group: group._id, state: { $in: ["rejected", "expired"] } }).select("driver");
       const excludedDriverIds = prior.map(offer => String(offer.driver));
-      const result = dispatchGroup(
-        this.registry.engine,
+      const dispatchConfig = {
+        groupId: String(group._id),
+        excludedDriverIds,
+        hub: engineGroup.riders[0].pickup
+      };
+      const dispatch = (registry, h3Index, useRoadEta) => dispatchGroup(
+        registry,
         engineGroup.riders,
         Date.now(),
-        this.engineCfg({ groupId: String(group._id), excludedDriverIds })
+        this.engineCfg({
+          ...dispatchConfig,
+          h3Index,
+          ...(useRoadEta ? {} : {
+            etaProvider: null,
+            graphEtaProvider: null,
+            graphShortlistK: null
+          })
+        })
       );
+      let result = dispatch(realRegistry.engine, realRegistry.spatialIndex, true);
+      if (!result.offers.length) {
+        result = dispatch(realRegistry.engine, realRegistry.spatialIndex, false);
+      }
+      if (!result.offers.length) {
+        result = dispatch(this.registry.engine, this.registry.spatialIndex, true);
+      }
+      if (!result.offers.length) {
+        result = dispatch(this.registry.engine, this.registry.spatialIndex, false);
+      }
       if (result.offers.length) candidates.push({ group, engineGroup, offers: result.offers });
     }
     if (!candidates.length) return [];
@@ -214,7 +306,34 @@ class EngineService {
       const driverId = driverIds[assignment.columnIndex];
       try {
         const offer = await this.claimAndOffer(candidate.group, driverId);
-        if (offer) created.push(offer);
+        if (offer) {
+          const simulatedDriver = await Driver.exists({ _id: driverId, isSimulation: true });
+          if (simulatedDriver) {
+            await reserveOffer(offer.group, driverId);
+            const trip = await startTrip(offer.group, driverId);
+            const [updatedDriver, group] = await Promise.all([
+              Driver.findById(driverId),
+              Group.findById(offer.group)
+            ]);
+            if (updatedDriver) this.registry.upsert(updatedDriver);
+            this.emitToGroup(group, "offer:accepted", {
+              offerId: String(offer._id),
+              groupId: String(offer.group),
+              driverId: String(driverId)
+            });
+            this.emitToGroup(group, "trip:started", {
+              tripId: String(trip._id),
+              groupId: String(offer.group),
+              driverId: String(driverId)
+            });
+            if (this.io) {
+              const tripEvent = trip.toObject();
+              delete tripEvent.fareSummaries;
+              this.io.to(`trip:${trip._id}`).emit("trip:started", tripEvent);
+            }
+          }
+          created.push(offer);
+        }
       } catch (error) {
         if (error.statusCode !== 409) throw error;
       }
@@ -289,7 +408,9 @@ class EngineService {
   startScheduler(intervalMs = 3000) {
     if (this.timer) return;
     this.timer = setInterval(() => {
-      this.processPending().catch(error => console.error(`Engine dispatch tick failed: ${error.message}`));
+      if (this.autoDispatchEnabled) {
+        this.processPending().catch(error => console.error(`Engine dispatch tick failed: ${error.message}`));
+      }
       this.expireOffers().catch(error => console.error(`Offer expiry tick failed: ${error.message}`));
       this.advanceTrips().catch(error => console.error(`Trip lifecycle tick failed: ${error.message}`));
     }, intervalMs);
@@ -312,7 +433,7 @@ class EngineService {
         if (error.statusCode !== 409) throw error;
       }
     }
-    if (expired.length) await this.dispatchOfferingGroups();
+    if (expired.length && this.autoDispatchEnabled) await this.dispatchOfferingGroups();
     return expired.length;
   }
 
@@ -321,15 +442,63 @@ class EngineService {
     for (const trip of active) {
       try {
         const result = await advancePersistentTrip(trip._id, trip.driver, now);
-        if (this.io) {
-          this.io.to(`trip:${trip._id}`).emit("trip:updated", result);
-          this.io.to(`vehicle:${trip.driver}`).emit("trip:updated", result);
-        }
+        this.emitTripProgress(trip, result);
       } catch (error) {
         if (error.statusCode !== 409) throw error;
       }
     }
     return active.length;
+  }
+
+  emitTripProgress(trip, progress) {
+    if (!this.io) return;
+    const eventPayload = {
+      tripId: String(trip._id),
+      groupId: String(trip.group),
+      driverId: String(trip.driver),
+      state: progress.status || trip.state,
+      status: progress.status || trip.state,
+      lastLocation: progress.lastLocation || trip.lastLocation,
+      speedKmh: trip.speedKmh,
+      totalDistanceKm: trip.totalDistanceKm,
+      distanceTravelledKm: progress.distanceTravelledKm ?? trip.totalDistanceKm,
+      remainingDistanceKm: progress.remainingDistanceKm ?? 0,
+      expectedEndAt: trip.expectedEndAt,
+      completedAt: progress.completedAt || trip.completedAt
+    };
+    const completed = eventPayload.state === "completed";
+    const eventName = completed ? "trip:completed" : "trip:updated";
+    const rooms = [
+      `trip:${trip._id}`,
+      `group:${trip.group}`,
+      `vehicle:${trip.driver}`
+    ];
+    for (const room of rooms) {
+      this.io.to(room).emit(eventName, eventPayload);
+    }
+    for (const requestId of trip.requests || []) {
+      const fareSummary = (progress.fareSummaries || trip.fareSummaries || [])
+        .find(summary => String(summary.requestId) === String(requestId));
+      this.io.to(`request:${requestId}`).emit(eventName, {
+        ...eventPayload,
+        ...(fareSummary ? { fareSummary } : {})
+      });
+    }
+    if (eventPayload.lastLocation) {
+      const locationEvent = {
+        tripId: String(trip._id),
+        driverId: String(trip.driver),
+        lat: eventPayload.lastLocation.lat,
+        lng: eventPayload.lastLocation.lng,
+        speedKmh: trip.speedKmh
+      };
+      for (const room of rooms) {
+        this.io.to(room).emit("driver:location", locationEvent);
+      }
+      for (const requestId of trip.requests || []) {
+        this.io.to(`request:${requestId}`).emit("driver:location", locationEvent);
+      }
+    }
   }
 
   async metrics() {

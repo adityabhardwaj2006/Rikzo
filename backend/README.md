@@ -77,6 +77,10 @@ The server exits with a clear configuration error if `MONGODB_URI` or `JWT_SECRE
 | `PORT` | No | HTTP port, default `4000` |
 | `NODE_ENV` | No | `development`, `test`, or `production` |
 | `CORS_ORIGIN` | No | Socket CORS origin |
+| `RIKZO_SIMULATION_ENABLED` | No | Enable nearby dummy riders and drivers; defaults on outside test/production |
+| `RIKZO_AUTO_DISPATCH_ENABLED` | No | Automatically dispatch on scheduler/API updates; defaults on in development and off in test/production. Set `false` for the manual driver-trigger workflow |
+| `RIKZO_BASE_FARE_INR` | No | Fare base per booked seat; default `25` |
+| `RIKZO_PER_KM_FARE_INR` | No | Fare rate per kilometre; default `12` |
 | `TEST_MONGODB_URI` | No | Reserved real-MongoDB integration test URI |
 
 Generate a JWT secret with `openssl rand -base64 48`. Do not reuse a sample or commit it.
@@ -89,6 +93,34 @@ npm run backend
 # or development watch mode:
 npm run dev --prefix backend
 ```
+
+## Local rider and driver simulation
+
+Simulation and automatic dispatch are enabled by default in development and disabled by default in test and production. Set `RIKZO_SIMULATION_ENABLED=false` to disable the dummy population. Set `RIKZO_AUTO_DISPATCH_ENABLED=false` to use the manual driver-trigger workflow; `POST /api/drivers/groups/form` then runs grouping and assignment when a driver taps the trigger.
+
+Each new request seeds four simulated drivers: two 0.2–0.9 km from the pickup and two 1.25–3.5 km away. For shared requests, it creates one or two simulated bookings, each with one or two passengers. The first booking is nearby and sized so the real request plus that booking meets the existing three-passenger minimum; an optional second booking is farther away but follows a similar route. The existing grouping pipeline considers these alongside real rider requests; H3 locates drivers and normal dispatch scoring selects one. A simulated driver's offer is accepted automatically and its trip starts, while real-driver offers require driver acceptance.
+
+Simulated driver records are reused and moved near new requests when available. Unmatched simulated rider requests use the existing fallback timeout and are cancelled by the scheduler.
+
+### Standalone location simulation API
+
+`POST /api/simulation/start` creates a process-local nearby world without MongoDB accounts or requests. It uses the existing `src/synthetic.js` generators, `DriverRegistry`/H3 index, `formGroup`, `dispatchGroup`, and `assignMinimumCost`. Coordinates are snapped with the local OSM coordinate snapper, and matched routes are returned as ordered Dijkstra road paths. Configure `RIKZO_OSM_FILE` with a local extract when the default Delhi extract does not cover the requested coordinates.
+
+Example:
+
+```json
+{
+  "userLocation": { "lat": 28.6139, "lng": 77.209 },
+  "driverCount": 12,
+  "passengerCount": 8,
+  "radiusKm": 3,
+  "seed": 42
+}
+```
+
+Use `POST /api/simulation/:simulationId/restart` to replace the current in-memory population; an empty body reuses the original configuration and seed. Request fields, response schema, and Postman examples are documented in [ANDROID_API_CONTRACT.md](./ANDROID_API_CONTRACT.md#10-location-based-simulation) and [Rikzo-Simulation.postman_collection.json](./postman/Rikzo-Simulation.postman_collection.json). Restarting the backend clears all standalone simulation state.
+
+When real drivers have eligible offers for a group, dispatch considers them before simulated drivers; simulated drivers are the fallback. `BOOKNEW` gives a 20% discount. Trip responses include a fare summary per booking, splitting trip distance by passenger seats; `GET /api/requests/trips/:id` returns only the authenticated passenger's summary. Demo rates are configurable using `RIKZO_BASE_FARE_INR` and `RIKZO_PER_KM_FARE_INR`.
 
 ## Authentication
 
@@ -104,6 +136,7 @@ Only `offline -> available` is accepted through the availability API. Attempts t
 | POST | `/api/auth/login` | Public | Login |
 | POST | `/api/requests` | Passenger | Create request; requires `Idempotency-Key` |
 | GET | `/api/requests/:id` | Passenger | Request status |
+| GET | `/api/requests/:id/matching` | Passenger | Matching phase, attempt history, nearby simulated agents, group/offer/trip summary |
 | POST | `/api/requests/:id/cancel` | Passenger | Cancel eligible request |
 | GET | `/api/requests/:id/group` | Passenger | Group membership |
 | GET | `/api/requests/trips/:id` | Passenger | Trip details |

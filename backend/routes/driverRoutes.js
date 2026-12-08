@@ -25,7 +25,11 @@ router.post("/trips/:id/start", asyncHandler(async (req, res) => {
   req.app.locals.engineService?.emitToGroup(group, "trip:started", {
     tripId: String(result._id), groupId: String(group._id), driverId: String(driver._id)
   });
-  req.app.locals.engineService?.io?.to(`trip:${result._id}`).emit("trip:started", result);
+  if (req.app.locals.engineService?.io) {
+    const tripEvent = result.toObject();
+    delete tripEvent.fareSummaries;
+    req.app.locals.engineService.io.to(`trip:${result._id}`).emit("trip:started", tripEvent);
+  }
   return res.json(result);
 }));
 router.post("/trips/:id/complete", asyncHandler(c.completeTrip));

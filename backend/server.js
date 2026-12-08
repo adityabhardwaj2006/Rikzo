@@ -31,8 +31,9 @@ async function start() {
 
 if (require.main === module) {
   start().catch(error => {
-    if (error?.name === "MongoServerSelectionError") {
-      console.error("MongoDB connection failed: unable to reach the configured Atlas cluster.");
+    if (error?.name === "MongooseServerSelectionError" || error?.name === "MongoServerSelectionError") {
+      console.error("MongoDB connection failed: unable to reach the configured MongoDB server.");
+      console.error(error.message);
     } else if (error?.name === "MongoParseError") {
       console.error("MongoDB connection failed: invalid MONGODB_URI.");
     } else {

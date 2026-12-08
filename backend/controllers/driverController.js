@@ -19,7 +19,7 @@ async function setAvailability(req, res) {
   driver.status = "available";
   await driver.save();
   req.app.locals.engineService?.registry.upsert(driver);
-  if (req.body.status === "available") {
+  if (req.body.status === "available" && req.app.locals.engineService?.autoDispatchEnabled) {
     setImmediate(() => req.app.locals.engineService?.processPending().catch(error =>
       console.error(`Engine dispatch after availability update failed: ${error.message}`)
     ));
@@ -31,9 +31,12 @@ async function updateLocation(req, res) {
   const driver = await getMyDriver(req);
   const updated = await updateDriverLocation(driver, req.body.lat, req.body.lng);
   req.app.locals.engineService?.registry.upsert(updated);
-  setImmediate(() => req.app.locals.engineService?.processPending().catch(error =>
-    console.error(`Engine dispatch after location update failed: ${error.message}`)
-  ));
+  await req.app.locals.engineService?.emitDriverLocation(updated, updated.location);
+  if (req.app.locals.engineService?.autoDispatchEnabled) {
+    setImmediate(() => req.app.locals.engineService.processPending().catch(error =>
+      console.error(`Engine dispatch after location update failed: ${error.message}`)
+    ));
+  }
   return res.json({ location: updated.location, status: updated.status });
 }
 
@@ -57,14 +60,19 @@ async function completeTrip(req, res) {
   if (!["started", "in_progress"].includes(trip.state)) return res.status(409).json({ error: `Cannot complete trip in ${trip.state} state` });
   const advanced = await advancePersistentTrip(trip._id, driver._id, Date.now());
   if (advanced.status !== "completed") {
+    req.app.locals.engineService?.emitTripProgress(trip, advanced);
     return res.status(409).json({ error: "Trip has not reached its expected completion time", trip: advanced });
   }
   const updatedDriver = await Driver.findById(driver._id);
   req.app.locals.engineService?.registry.upsert(updatedDriver);
   const completed = await Trip.findById(trip._id);
-  const group = await require("../models/Group").findById(trip.group);
-  req.app.locals.engineService?.emitToGroup(group, "trip:completed", { tripId: String(trip._id), state: "completed" });
-  req.app.locals.engineService?.io?.to(`trip:${trip._id}`).emit("trip:completed", completed);
+  req.app.locals.engineService?.emitTripProgress(completed, {
+    status: "completed",
+    completedAt: completed.completedAt,
+    lastLocation: completed.lastLocation,
+    distanceTravelledKm: completed.distanceTravelledKm,
+    fareSummaries: completed.fareSummaries
+  });
   return res.json(completed);
 }
 
@@ -77,6 +85,7 @@ async function cancelTrip(req, res) {
   req.app.locals.engineService?.registry.upsert(updatedDriver);
   const group = await require("../models/Group").findById(trip.group);
   req.app.locals.engineService?.emitToGroup(group, "trip:cancelled", { tripId: String(trip._id), state: "cancelled" });
+  req.app.locals.engineService?.io?.to(`trip:${trip._id}`).emit("trip:cancelled", cancelled);
   return res.json(cancelled);
 }
 

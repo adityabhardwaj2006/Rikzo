@@ -125,21 +125,25 @@ Body:
   "dropoff": { "lat": "<number>", "lng": "<number>", "address": "<optional string>" },
   "passengers": 1,
   "share": false,
-  "fallbackChoice": "wait"
+  "fallbackChoice": "wait",
+  "promoCode": "BOOKNEW"
 }
 ```
 
-`passengers` is converted to a number and must resolve to an integer from 1 through 2; it defaults to `1`. `share` defaults to `false` and should be sent as a JSON boolean. `fallbackChoice` defaults to `"wait"`; model values are `"wait"`, `"solo"`, and `"cancel"`. Coordinates must be numeric values in latitude `[-90, 90]` and longitude `[-180, 180]`. The request's passenger and idempotency key are scoped together.
+`passengers` is converted to a number and must resolve to an integer from 1 through 2; it defaults to `1`. `share` defaults to `false` and should be sent as a JSON boolean. `fallbackChoice` defaults to `"wait"`; model values are `"wait"`, `"solo"`, and `"cancel"`. `promoCode` is optional and currently accepts `BOOKNEW` (case-insensitive), which applies a 20% discount to this booking's fare. Coordinates must be numeric values in latitude `[-90, 90]` and longitude `[-180, 180]`. The request's passenger and idempotency key are scoped together.
+
+With simulation enabled, the backend seeds four simulated drivers around the request pickup: two nearby (0.2–0.9 km) and two at moderate distance (1.25–3.5 km). For shared requests, it seeds one or two route-compatible simulated bookings, each for one or two passengers. In development, automatic dispatch is enabled by default and matching begins after the request is created. Set `RIKZO_AUTO_DISPATCH_ENABLED=false` to use the manual driver-trigger workflow, where the request waits for `POST /api/drivers/groups/form`. Test and production environments default to manual dispatch.
 
 Success: HTTP `201` with a RideRequest document. Replaying the same key for the same passenger returns HTTP `200` with the original document, not a second ride.
 
-RideRequest document fields are `_id`, `passenger`, `pickup`, `dropoff`, `passengers`, `share`, `fallbackChoice`, `state`, `group`, `trip`, `idempotencyKey`, optional `cancelledAt`, `createdAt`, `updatedAt`, and Mongoose `__v`. `pickup`/`dropoff` contain `lat`, `lng`, and optional `address`; `group` and `trip` are ObjectId references or `null`.
+RideRequest document fields are `_id`, `passenger`, `pickup`, `dropoff`, `passengers`, `share`, `promoCode`, `fallbackChoice`, `state`, `matchingAttempts`, `lastMatchingAttemptAt`, `group`, `trip`, `idempotencyKey`, optional `cancelledAt`, `createdAt`, `updatedAt`, and Mongoose `__v`. `pickup`/`dropoff` contain `lat`, `lng`, and optional `address`; `group` and `trip` are ObjectId references or `null`.
 
 Errors:
 
 - `400 {"error":"Idempotency-Key header required"}`
 - `400 {"error":"Invalid coordinates"}`
 - `400 {"error":"Invalid passenger count"}`
+- `400 {"error":"Invalid promo code"}`
 - `401` authentication error
 - `403 {"error":"Forbidden"}` for a non-passenger role
 - `409 {"error":"Duplicate resource"}` is the generic duplicate-key fallback; normal same-passenger idempotency replays return the original request with `200`
@@ -150,6 +154,38 @@ Errors:
 Success: HTTP `200` with the RideRequest document described above. A missing request or a request belonging to another passenger returns `404 {"error":"Request not found"}`.
 
 The schema allows these request states: `pending`, `grouped`, `offered`, `accepted`, `started`, `completed`, `cancelled`, `expired`. In the current assignment flow, grouping sets `grouped`, acceptance sets `accepted`, and trip start/completion set `started`/`completed`; `offered` is in the schema but the current offer creation path does not set it.
+
+### Read matching progress — `GET /api/requests/:id/matching`
+
+Returns an owner-scoped summary for the rider's “finding a ride” screen. Poll while the request is pending (for example, every 3–5 seconds); the ordinary request endpoint remains available for the persisted request state.
+
+```json
+{
+  "requestId": "<ObjectId>",
+  "requestState": "pending",
+  "phase": "searching_for_group",
+  "explanation": "The matching engine has checked the pending rider pool; no group has been formed yet.",
+  "dispatchMode": "automatic",
+  "matchingAttempts": 2,
+  "lastMatchingAttemptAt": "<ISO date>",
+  "simulation": {
+    "enabled": true,
+    "seeded": true,
+    "dummyRidersCreated": 2,
+    "availableNearbyDrivers": 4,
+    "availableNearbySimulatedDrivers": 4
+  },
+  "candidatePool": {
+    "pendingSharedRequests": 3,
+    "compatiblePendingRequests": 2
+  },
+  "group": null,
+  "offer": null,
+  "trip": null
+}
+```
+
+`phase` can be `engine_unavailable`, `awaiting_driver_dispatch`, `queued_for_matching`, `searching_for_group`, `group_formed`, `driver_offer_pending`, `driver_assigned`, `trip_in_progress`, `completed`, `cancelled`, or `expired`. The response also includes group, offer, and live trip summaries when they exist. A missing request or one owned by another passenger returns `404 {"error":"Request not found"}`.
 
 ### Cancel request — `POST /api/requests/:id/cancel`
 
@@ -163,13 +199,15 @@ Canceling a grouped request dissolves the pre-trip group and returns the other e
 
 Success: HTTP `200` with a Group document whose `requests` array is populated with RideRequest documents. The group has `_id`, `requests`, `state`, `driver`, `dispatchedAt`, `pickup`, `dropoff`, `route`, `dissolveReason`, `createdAt`, `updatedAt`, and `__v`. `state` is `forming`, `offering`, `claimed`, `trip`, `dissolved`, or `completed`. The persisted engine route is `null` or `{ pickupOrderIds, orderIds, totalDistance }`.
 
+Populated member requests include only the fields needed for group display; another passenger's promo code and idempotency key are not returned.
+
 Errors: `404 {"error":"Request not found"}` or `404 {"error":"Request is not in a group"}`.
 
 ### Read passenger trip — `GET /api/requests/trips/:id`
 
 `:id` is a Trip ObjectId, not a group ID.
 
-Success: HTTP `200` with the Trip document described in the driver trip section. Errors: `404 {"error":"Trip not found"}` or `403 {"error":"Forbidden"}` when the trip exists but is not linked to one of the passenger's requests.
+Success: HTTP `200` with the Trip document described in the driver trip section, plus `fareSummary` for this passenger's request. The passenger response omits other group members' fare summaries. Errors: `404 {"error":"Trip not found"}` or `403 {"error":"Forbidden"}` when the trip exists but is not linked to one of the passenger's requests.
 
 ## 4. Driver endpoints
 
@@ -228,7 +266,9 @@ Success: HTTP `200` with the updated Offer document (`state: "rejected"`). The r
 
 Success: HTTP `200` with this driver's newest Trip in `assigned`, `started`, or `in_progress`. If there is no active trip: `404 {"error":"No active trip"}`.
 
-A Trip document has `_id`, `group`, `driver`, `requests`, `state`, `startedAt`, `expectedEndAt`, `lastUpdatedAt`, `completedAt`, `startLocation`, `lastLocation`, `waypoints`, `totalDistanceKm`, `speedKmh`, `estimatedDurationMs`, `passengerCount`, `emptyDistanceKm`, `distanceTravelledKm`, `cancelReason`, `createdAt`, `updatedAt`, and `__v`. `state` is `assigned`, `started`, `in_progress`, `completed`, `cancelled`, or `orphaned`. Coordinates use `{lat, lng}` objects; references are ObjectId strings.
+A Trip document has `_id`, `group`, `driver`, `requests`, `state`, `startedAt`, `expectedEndAt`, `lastUpdatedAt`, `completedAt`, `startLocation`, `lastLocation`, `waypoints`, `totalDistanceKm`, `speedKmh`, `estimatedDurationMs`, `passengerCount`, `emptyDistanceKm`, `distanceTravelledKm`, `fareSummaries`, `cancelReason`, `createdAt`, `updatedAt`, and `__v`. `state` is `assigned`, `started`, `in_progress`, `completed`, `cancelled`, or `orphaned`. Coordinates use `{lat, lng}` objects; references are ObjectId strings.
+
+Each fare summary has `requestId`, `currency` (`INR`), allocated `distanceKm`, `baseFare`, `perKmRate`, `distanceFare`, `subtotal`, `promoCode`, `discountRate`, `discountAmount`, and `totalFare`. The default rates are ₹25 per booked seat plus ₹12/km, configurable using `RIKZO_BASE_FARE_INR` and `RIKZO_PER_KM_FARE_INR`. `BOOKNEW` discounts that booking's subtotal by 20%. Trip fare is divided across bookings according to their seat counts.
 
 ### Start trip — `POST /api/drivers/trips/:id/start`
 
@@ -267,7 +307,7 @@ Success: HTTP `200` with the completed Trip document. Errors: `404 {"error":"Tri
 
 ### Trigger pending grouping/dispatch — `POST /api/drivers/groups/form`
 
-No body is required. This is a global engine trigger, not a per-driver action.
+No body is required. This is a global engine trigger, not a per-driver action. In manual-dispatch mode, the Android driver's one-tap dispatch control should call this endpoint after the driver has sent a location and become available.
 
 Success: HTTP `200`:
 
@@ -356,14 +396,14 @@ Server events and payloads:
 | `offer:accepted` | Group/request rooms: `{ offerId, groupId, driverId }`; vehicle room: `{ offerId, groupId }` |
 | `offer:rejected` | `{ offerId, groupId, driverId }` |
 | `offer:expired` | `{ offerId, groupId }` |
-| `driver:location` | `{ driverId, lat, lng }` |
-| `trip:started` | Group/request rooms: `{ tripId, groupId, driverId }`; trip room: full Trip document |
-| `trip:updated` | In progress: `{ status, tripId, lastLocation, distanceTravelledKm, remainingDistanceKm }`; completed: `{ status, tripId, completedAt }` |
-| `trip:completed` | Group/request rooms: `{ tripId, state: "completed" }`; trip room: full Trip document |
-| `trip:cancelled` | `{ tripId, state: "cancelled" }` to group/request/vehicle rooms |
+| `driver:location` | `{ driverId, lat, lng, tripId?, speedKmh? }`; scheduled trip ticks publish simulated movement |
+| `trip:started` | Group/request rooms: `{ tripId, groupId, driverId }`; trip room: Trip document without fare summaries |
+| `trip:updated` | `{ status, state, tripId, groupId, driverId, lastLocation, speedKmh, totalDistanceKm, distanceTravelledKm, remainingDistanceKm, expectedEndAt }`; request room also receives its own `fareSummary` |
+| `trip:completed` | Completion event with final progress; request room also receives its own `fareSummary` |
+| `trip:cancelled` | `{ tripId, state: "cancelled" }` to group/request/vehicle/trip rooms |
 | `error` | `{ message }` |
 
-Not every event is emitted to every room. In particular, the current cancel-trip handler does not send `trip:cancelled` to the `trip:<tripId>` room. Events are notifications, not the source of truth; recover state with the REST GET endpoints.
+Events are notifications, not the source of truth; recover state with the REST GET endpoints.
 
 ## 7. Recommended Android workflows
 
@@ -411,4 +451,91 @@ The app needs the Android `INTERNET` permission. This backend's development URL 
 - Unknown API paths and some Mongoose validation failures do not have a stable JSON error contract.
 - `TEST_MONGODB_URI` is not currently consumed by the test scripts. The integration suite uses a disposable in-memory replica set; do not point development or tests at production data.
 - This contract documents implementation behavior, not a guarantee of backward compatibility. Keep Android tolerant of added response fields and unknown enum values.
+
+## 10. Location-based simulation
+
+The simulation endpoints are public development/demo APIs. They do not authenticate users or create MongoDB `User`, `Driver`, or `RideRequest` documents. Simulations are held in process memory; restarting the backend clears them. The generator and matcher reuse Rikzo's existing synthetic generators, H3 driver registry, shared-request grouping, dispatch eligibility/ranking/road ETA, and Hungarian batch assignment. OSM graph routes use the configured local extract and the repository's coordinate snapper and Dijkstra implementation.
+
+### Start — `POST /api/simulation/start`
+
+```json
+{
+  "userLocation": { "lat": 28.6139, "lng": 77.209 },
+  "driverCount": 12,
+  "passengerCount": 8,
+  "radiusKm": 3,
+  "seed": 42
+}
+```
+
+`userLocation` is required. The optional `driverCount` and `passengerCount` default to `12` and `8`, each accepts `0` through `100`. `radiusKm` defaults to `3` and accepts `0.1` through `10`. `seed` is an optional unsigned 32-bit integer; when omitted, a random seed is selected and returned in `config`.
+
+Success: HTTP `201`. Coordinates in drivers, passenger pickups/destinations, stops, and route polylines are snapped to accessible nodes in the local OSM graph. Driver status is `available` or `on_trip`; passengers not included in a valid dispatch group have `requestStatus: "unmatched"`. A route is returned for each matched assignment, with coordinates in travel order and cumulative road distance/ETA.
+
+```json
+{
+  "success": true,
+  "simulationId": "sim_<uuid>",
+  "userLocation": { "lat": 28.6139, "lng": 77.209 },
+  "config": {
+    "driverCount": 12,
+    "passengerCount": 8,
+    "radiusKm": 3,
+    "seed": 42
+  },
+  "drivers": [{
+    "id": "sim_<uuid>_driver_001",
+    "name": "Simulated Driver 1",
+    "location": { "lat": 28.614, "lng": 77.209 },
+    "status": "available",
+    "capacity": 4,
+    "headingDeg": 120,
+    "speedKmh": 24,
+    "lastHeartbeatAt": "<ISO-8601 timestamp>"
+  }],
+  "passengers": [{
+    "id": "sim_<uuid>_passenger_001",
+    "requestId": "sim_<uuid>_request_001",
+    "name": "Simulated Passenger 1",
+    "pickup": { "lat": 28.614, "lng": 77.209 },
+    "destination": { "lat": 28.62, "lng": 77.215 },
+    "passengerCount": 1,
+    "requestTimestamp": "<ISO-8601 timestamp>",
+    "sharePreference": true,
+    "requestStatus": "assigned"
+  }],
+  "assignments": [{
+    "driverId": "sim_<uuid>_driver_001",
+    "passengerIds": ["sim_<uuid>_passenger_001"],
+    "passengerRequestIds": ["sim_<uuid>_request_001"],
+    "totalPassengers": 1,
+    "etaSec": 420,
+    "routeId": "sim_<uuid>_driver_001_route"
+  }],
+  "routes": [{
+    "id": "sim_<uuid>_driver_001_route",
+    "driverId": "sim_<uuid>_driver_001",
+    "passengerIds": ["sim_<uuid>_passenger_001"],
+    "coordinates": [
+      { "lat": 28.614, "lng": 77.209 },
+      { "lat": 28.615, "lng": 77.21 }
+    ],
+    "stops": [{
+      "type": "pickup",
+      "passengerId": "sim_<uuid>_passenger_001",
+      "location": { "lat": 28.615, "lng": 77.21 }
+    }],
+    "distanceKm": 2.4,
+    "etaSec": 420
+  }]
+}
+```
+
+The arrays contain all generated entities/results; the example shows one element per array. `stops` list all pickups followed by the existing pooled route's drop-off order. HTTP `400` indicates invalid input, `422` means the requested population could not be snapped/routed in the loaded extract, and `503` means no local OSM graph is configured. Set `RIKZO_OSM_FILE` to a local OSM extract if the default `data/osm/delhi-bounded.osm.gz` does not cover the requested location. No external routing service is used.
+
+### Restart — `POST /api/simulation/:simulationId/restart`
+
+Replaces the process-local state for that simulation instead of appending entities. An empty body repeats the prior center, counts, radius, and seed, generating the same locations and entity IDs. Send any start fields in the body to override them; omitted values retain the previous settings. HTTP `404` is returned if the simulation is not held by this backend process.
+
+Postman requests are in [Rikzo-Simulation.postman_collection.json](./postman/Rikzo-Simulation.postman_collection.json).
 

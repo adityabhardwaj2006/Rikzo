@@ -11,6 +11,7 @@ const { respondToOffer } = require("../../src/offer-response.js");
 const { createSimulatorConfig } = require("../../src/simulator-config.js");
 const { createSimulatorState } = require("../../src/simulator-state.js");
 const tripLifecycle = require("../../src/trip-lifecycle.js");
+const { calculateFareSummaries } = require("./fareService.js");
 const { toEngineRequest, restoreRoute } = require("./engineAdapter.js");
 
 function conflict(message) {
@@ -227,7 +228,8 @@ async function startTrip(groupId, driverId) {
         speedKmh: engineTrip.speedKmh,
         estimatedDurationMs: engineTrip.estimatedDurationMs,
         passengerCount: engineTrip.passengerCount,
-        emptyDistanceKm: engineTrip.emptyDistanceKm
+        emptyDistanceKm: engineTrip.emptyDistanceKm,
+        fareSummaries: calculateFareSummaries(requestsSnapshot, engineTrip.totalDistanceKm)
       }], { session }).then(rows => rows[0]);
       const changed = await RideRequest.updateMany(
         { _id: { $in: group.requests }, state: "accepted" },
@@ -306,10 +308,18 @@ async function advancePersistentTrip(tripId, driverId, now = Date.now()) {
   });
   if (!engineResult.success) throw conflict("Trip could not advance");
   if (engineResult.completedAt !== undefined) {
-    await completePersistentTrip(runtime, now);
-    return { status: "completed", tripId: String(runtime.tripDoc._id), completedAt: new Date(now) };
+    const completed = await completePersistentTrip(runtime, now);
+    return {
+      status: "completed",
+      tripId: String(runtime.tripDoc._id),
+      completedAt: new Date(now),
+      lastLocation: completed.lastLocation,
+      distanceTravelledKm: completed.distanceTravelledKm,
+      fareSummaries: completed.fareSummaries
+    };
   }
   const lastLocation = runtime.engineRegistry.get(String(driverId));
+  const distanceTravelledKm = runtime.runtimeTrip.distanceTravelledKm || 0;
   const updated = await Trip.findOneAndUpdate(
     { _id: tripId, driver: driverId, state: { $in: ["started", "in_progress"] }, lastUpdatedAt: previousUpdatedAt },
     {
@@ -317,7 +327,8 @@ async function advancePersistentTrip(tripId, driverId, now = Date.now()) {
         state: "in_progress",
         lastUpdatedAt: new Date(now),
         lastLocation: { lat: lastLocation.lat, lng: lastLocation.lng },
-        distanceTravelledKm: runtime.runtimeTrip.distanceTravelledKm || 0
+        distanceTravelledKm,
+        fareSummaries: calculateFareSummaries(runtime.requests, distanceTravelledKm)
       }
     },
     { new: true }
@@ -328,7 +339,11 @@ async function advancePersistentTrip(tripId, driverId, now = Date.now()) {
     tripId: String(updated._id),
     lastLocation: updated.lastLocation,
     distanceTravelledKm: updated.distanceTravelledKm,
-    remainingDistanceKm: Math.max(0, updated.totalDistanceKm - updated.distanceTravelledKm)
+    remainingDistanceKm: Math.max(0, updated.totalDistanceKm - updated.distanceTravelledKm),
+    speedKmh: updated.speedKmh,
+    totalDistanceKm: updated.totalDistanceKm,
+    expectedEndAt: updated.expectedEndAt,
+    fareSummaries: updated.fareSummaries
   };
 }
 
@@ -338,7 +353,14 @@ async function completePersistentTrip(runtime, now = Date.now()) {
     await session.withTransaction(async () => {
       const completed = await Trip.updateOne(
         { _id: runtime.tripDoc._id, state: { $in: ["started", "in_progress"] }, expectedEndAt: { $lte: new Date(now) } },
-        { $set: { state: "completed", completedAt: new Date(now), lastUpdatedAt: new Date(now), lastLocation: runtime.tripDoc.waypoints.at(-1), distanceTravelledKm: runtime.tripDoc.totalDistanceKm } },
+        { $set: {
+          state: "completed",
+          completedAt: new Date(now),
+          lastUpdatedAt: new Date(now),
+          lastLocation: runtime.tripDoc.waypoints.at(-1),
+          distanceTravelledKm: runtime.tripDoc.totalDistanceKm,
+          fareSummaries: calculateFareSummaries(runtime.requests, runtime.tripDoc.totalDistanceKm)
+        } },
         { session }
       );
       if (!completed.modifiedCount) throw conflict("Trip cannot be completed yet");
