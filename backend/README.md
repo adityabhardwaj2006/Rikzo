@@ -77,7 +77,7 @@ The server exits with a clear configuration error if `MONGODB_URI` or `JWT_SECRE
 | `PORT` | No | HTTP port, default `4000` |
 | `NODE_ENV` | No | `development`, `test`, or `production` |
 | `CORS_ORIGIN` | No | Socket CORS origin |
-| `RIKZO_SIMULATION_ENABLED` | No | Enable nearby dummy riders and drivers; defaults on outside test/production |
+| `RIKZO_SIMULATION_ENABLED` | No | Deprecated compatibility flag; real requests no longer seed simulated MongoDB entities |
 | `RIKZO_AUTO_DISPATCH_ENABLED` | No | Automatically dispatch on scheduler/API updates; defaults on in development and off in test/production. Set `false` for the manual driver-trigger workflow |
 | `RIKZO_BASE_FARE_INR` | No | Fare base per booked seat; default `25` |
 | `RIKZO_PER_KM_FARE_INR` | No | Fare rate per kilometre; default `12` |
@@ -96,15 +96,13 @@ npm run dev --prefix backend
 
 ## Local rider and driver simulation
 
-Simulation and automatic dispatch are enabled by default in development and disabled by default in test and production. Set `RIKZO_SIMULATION_ENABLED=false` to disable the dummy population. Set `RIKZO_AUTO_DISPATCH_ENABLED=false` to use the manual driver-trigger workflow; `POST /api/drivers/groups/form` then runs grouping and assignment when a driver taps the trigger.
-
-Each new request seeds four simulated drivers: two 0.2–0.9 km from the pickup and two 1.25–3.5 km away. For shared requests, it creates one or two simulated bookings, each with one or two passengers. The first booking is nearby and sized so the real request plus that booking meets the existing three-passenger minimum; an optional second booking is farther away but follows a similar route. The existing grouping pipeline considers these alongside real rider requests; H3 locates drivers and normal dispatch scoring selects one. A simulated driver's offer is accepted automatically and its trip starts, while real-driver offers require driver acceptance.
-
-Simulated driver records are reused and moved near new requests when available. Unmatched simulated rider requests use the existing fallback timeout and are cancelled by the scheduler.
+The standalone simulation API is independent of real passenger and driver requests. It creates simulation-only data in memory and does not create MongoDB accounts, drivers, or ride requests. Separately, when request simulation is enabled, shared ride requests are seeded with nearby simulation-only riders and drivers so the matching workflow can be demonstrated end to end. Request simulation is enabled by default only outside test and production environments; set `RIKZO_SIMULATION_ENABLED=true` to opt in elsewhere. `RIKZO_AUTO_DISPATCH_ENABLED` controls automatic grouping and dispatch independently.
 
 ### Standalone location simulation API
 
-`POST /api/simulation/start` creates a process-local nearby world without MongoDB accounts or requests. It uses the existing `src/synthetic.js` generators, `DriverRegistry`/H3 index, `formGroup`, `dispatchGroup`, and `assignMinimumCost`. Coordinates are snapped with the local OSM coordinate snapper, and matched routes are returned as ordered Dijkstra road paths. Configure `RIKZO_OSM_FILE` with a local extract when the default Delhi extract does not cover the requested coordinates.
+`POST /api/simulation/start` creates a process-local population; `GET /api/simulation/:simulationId` reads its current snapshot; `POST /api/simulation/:simulationId/restart` replaces its population. It uses the existing synthetic generators, `DriverRegistry`/H3 index, `formGroup`, `dispatchGroup`, `assignMinimumCost`, and Dijkstra road routing. Generated locations are snapped to accessible OSM nodes within the configured radius. The simulation requires a local OSM graph; configure `RIKZO_OSM_FILE` if the default Delhi extract does not cover the requested coordinates.
+
+The bundled road extract covers accessible road nodes between 28.3772041°–28.8871° N and 76.8238411°–77.3850545° E. It is derived from the Delhi NCT OpenStreetMap extract, with the OSM road tags used by the existing importer preserved. © OpenStreetMap contributors, ODbL 1.0; [source extract](https://download.openstreetmap.fr/extracts/asia/india/national_capital_territory_of_delhi-latest.osm.pbf).
 
 Example:
 
@@ -118,9 +116,7 @@ Example:
 }
 ```
 
-Use `POST /api/simulation/:simulationId/restart` to replace the current in-memory population; an empty body reuses the original configuration and seed. Request fields, response schema, and Postman examples are documented in [ANDROID_API_CONTRACT.md](./ANDROID_API_CONTRACT.md#10-location-based-simulation) and [Rikzo-Simulation.postman_collection.json](./postman/Rikzo-Simulation.postman_collection.json). Restarting the backend clears all standalone simulation state.
-
-When real drivers have eligible offers for a group, dispatch considers them before simulated drivers; simulated drivers are the fallback. `BOOKNEW` gives a 20% discount. Trip responses include a fare summary per booking, splitting trip distance by passenger seats; `GET /api/requests/trips/:id` returns only the authenticated passenger's summary. Demo rates are configurable using `RIKZO_BASE_FARE_INR` and `RIKZO_PER_KM_FARE_INR`.
+Simulations expire after 30 minutes without activity and are kept in a process-local least-recently-used store capped at 20 entries. Restarting the backend clears that state. Request fields, response schema, and Postman examples are documented in [ANDROID_API_CONTRACT.md](./ANDROID_API_CONTRACT.md#10-location-based-simulation) and [Rikzo-Simulation.postman_collection.json](./postman/Rikzo-Simulation.postman_collection.json).
 
 ## Authentication
 

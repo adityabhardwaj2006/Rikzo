@@ -111,6 +111,7 @@ async function seedSimulationPopulation(request) {
   if (!request?._id || !request.pickup || !request.dropoff) {
     throw new TypeError("A persisted ride request with pickup and dropoff is required");
   }
+  if (!request.share) return { riders: 0, drivers: 0 };
 
   const sourceId = String(request._id);
   const seed = Number.parseInt(sourceId.slice(-8), 16) || 1;

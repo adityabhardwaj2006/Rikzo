@@ -132,7 +132,7 @@ Body:
 
 `passengers` is converted to a number and must resolve to an integer from 1 through 2; it defaults to `1`. `share` defaults to `false` and should be sent as a JSON boolean. `fallbackChoice` defaults to `"wait"`; model values are `"wait"`, `"solo"`, and `"cancel"`. `promoCode` is optional and currently accepts `BOOKNEW` (case-insensitive), which applies a 20% discount to this booking's fare. Coordinates must be numeric values in latitude `[-90, 90]` and longitude `[-180, 180]`. The request's passenger and idempotency key are scoped together.
 
-With simulation enabled, the backend seeds four simulated drivers around the request pickup: two nearby (0.2–0.9 km) and two at moderate distance (1.25–3.5 km). For shared requests, it seeds one or two route-compatible simulated bookings, each for one or two passengers. In development, automatic dispatch is enabled by default and matching begins after the request is created. Set `RIKZO_AUTO_DISPATCH_ENABLED=false` to use the manual driver-trigger workflow, where the request waits for `POST /api/drivers/groups/form`. Test and production environments default to manual dispatch.
+When request simulation is enabled, a shared ride request seeds simulation-only nearby riders and drivers to exercise matching, dispatch, and trip creation. These entities are associated with the source request and marked as simulation data. Request simulation is enabled by default only outside test and production environments; set `RIKZO_SIMULATION_ENABLED=true` to opt in elsewhere. This is separate from the isolated, in-memory location simulation endpoints in section 10. In development, automatic dispatch is enabled by default; set `RIKZO_AUTO_DISPATCH_ENABLED=false` to use the manual driver-trigger workflow, where the request waits for `POST /api/drivers/groups/form`. Test and production environments default to manual dispatch.
 
 Success: HTTP `201` with a RideRequest document. Replaying the same key for the same passenger returns HTTP `200` with the original document, not a second ride.
 
@@ -454,76 +454,89 @@ The app needs the Android `INTERNET` permission. This backend's development URL 
 
 ## 10. Location-based simulation
 
-The simulation endpoints are public development/demo APIs. They do not authenticate users or create MongoDB `User`, `Driver`, or `RideRequest` documents. Simulations are held in process memory; restarting the backend clears them. The generator and matcher reuse Rikzo's existing synthetic generators, H3 driver registry, shared-request grouping, dispatch eligibility/ranking/road ETA, and Hungarian batch assignment. OSM graph routes use the configured local extract and the repository's coordinate snapper and Dijkstra implementation.
+These public development/demo endpoints create simulation-only entities in process memory. They do not authenticate users or create MongoDB `User`, `Driver`, or `RideRequest` documents. The simulation uses the existing synthetic generators, H3 registry, grouping, dispatch, Hungarian assignment, OSM coordinate snapper, and Dijkstra road graph. All generated locations are snapped accessible OSM nodes within `radiusKm`; passenger journeys and returned assignment routes must be found on the graph. Straight-line routes are never returned as a fallback.
+
+Simulations expire after 30 minutes without a start, restart, or snapshot read. At most 20 are retained per backend process; least recently accessed simulations are evicted first. Restarting or replacing the backend process loses its simulations. HTTP `404` with `{"error":"Simulation not found or expired"}` is returned for missing, evicted, or expired IDs.
 
 ### Start — `POST /api/simulation/start`
+
+Request:
 
 ```json
 {
   "userLocation": { "lat": 28.6139, "lng": 77.209 },
-  "driverCount": 12,
-  "passengerCount": 8,
+  "driverCount": 10,
+  "passengerCount": 15,
   "radiusKm": 3,
   "seed": 42
 }
 ```
 
-`userLocation` is required. The optional `driverCount` and `passengerCount` default to `12` and `8`, each accepts `0` through `100`. `radiusKm` defaults to `3` and accepts `0.1` through `10`. `seed` is an optional unsigned 32-bit integer; when omitted, a random seed is selected and returned in `config`.
+`userLocation` must contain numeric latitude and longitude values in their valid geographic ranges. `driverCount` and `passengerCount` default to `12` and `8`, and each accepts `0` through `100`. `radiusKm` defaults to `3` and accepts `0.1` through `10`. `seed` is an optional unsigned 32-bit integer.
 
-Success: HTTP `201`. Coordinates in drivers, passenger pickups/destinations, stops, and route polylines are snapped to accessible nodes in the local OSM graph. Driver status is `available` or `on_trip`; passengers not included in a valid dispatch group have `requestStatus: "unmatched"`. A route is returned for each matched assignment, with coordinates in travel order and cumulative road distance/ETA.
+Success: HTTP `201`, with the complete in-memory snapshot:
+
+The following valid JSON example shows one representative item in each non-empty array; an actual response includes every generated driver and passenger for the requested counts. Coordinate values are illustrative; actual responses contain exact OSM node coordinates.
 
 ```json
 {
   "success": true,
-  "simulationId": "sim_<uuid>",
+  "simulationId": "sim_7f03d119-2e78-4a14-9a38-195707700010",
   "userLocation": { "lat": 28.6139, "lng": 77.209 },
   "config": {
-    "driverCount": 12,
-    "passengerCount": 8,
+    "driverCount": 10,
+    "passengerCount": 15,
     "radiusKm": 3,
     "seed": 42
   },
+  "createdAt": "2026-12-09T00:00:00.000Z",
+  "updatedAt": "2026-12-09T00:00:00.000Z",
+  "expiresAt": "2026-12-09T00:30:00.000Z",
   "drivers": [{
-    "id": "sim_<uuid>_driver_001",
+    "id": "sim_7f03d119-2e78-4a14-9a38-195707700010_driver_001",
     "name": "Simulated Driver 1",
     "location": { "lat": 28.614, "lng": 77.209 },
     "status": "available",
     "capacity": 4,
     "headingDeg": 120,
     "speedKmh": 24,
-    "lastHeartbeatAt": "<ISO-8601 timestamp>"
+    "lastHeartbeatAt": "2026-12-09T00:00:00.000Z"
   }],
   "passengers": [{
-    "id": "sim_<uuid>_passenger_001",
-    "requestId": "sim_<uuid>_request_001",
+    "id": "sim_7f03d119-2e78-4a14-9a38-195707700010_passenger_001",
+    "requestId": "sim_7f03d119-2e78-4a14-9a38-195707700010_request_001",
     "name": "Simulated Passenger 1",
     "pickup": { "lat": 28.614, "lng": 77.209 },
     "destination": { "lat": 28.62, "lng": 77.215 },
     "passengerCount": 1,
-    "requestTimestamp": "<ISO-8601 timestamp>",
+    "requestTimestamp": "2026-12-09T00:00:00.000Z",
     "sharePreference": true,
     "requestStatus": "assigned"
   }],
   "assignments": [{
-    "driverId": "sim_<uuid>_driver_001",
-    "passengerIds": ["sim_<uuid>_passenger_001"],
-    "passengerRequestIds": ["sim_<uuid>_request_001"],
+    "driverId": "sim_7f03d119-2e78-4a14-9a38-195707700010_driver_001",
+    "passengerIds": ["sim_7f03d119-2e78-4a14-9a38-195707700010_passenger_001"],
+    "passengerRequestIds": ["sim_7f03d119-2e78-4a14-9a38-195707700010_request_001"],
     "totalPassengers": 1,
     "etaSec": 420,
-    "routeId": "sim_<uuid>_driver_001_route"
+    "routeId": "sim_7f03d119-2e78-4a14-9a38-195707700010_driver_001_route"
   }],
   "routes": [{
-    "id": "sim_<uuid>_driver_001_route",
-    "driverId": "sim_<uuid>_driver_001",
-    "passengerIds": ["sim_<uuid>_passenger_001"],
+    "id": "sim_7f03d119-2e78-4a14-9a38-195707700010_driver_001_route",
+    "driverId": "sim_7f03d119-2e78-4a14-9a38-195707700010_driver_001",
+    "passengerIds": ["sim_7f03d119-2e78-4a14-9a38-195707700010_passenger_001"],
     "coordinates": [
       { "lat": 28.614, "lng": 77.209 },
       { "lat": 28.615, "lng": 77.21 }
     ],
     "stops": [{
       "type": "pickup",
-      "passengerId": "sim_<uuid>_passenger_001",
+      "passengerId": "sim_7f03d119-2e78-4a14-9a38-195707700010_passenger_001",
       "location": { "lat": 28.615, "lng": 77.21 }
+    }, {
+      "type": "dropoff",
+      "passengerId": "sim_7f03d119-2e78-4a14-9a38-195707700010_passenger_001",
+      "location": { "lat": 28.62, "lng": 77.215 }
     }],
     "distanceKm": 2.4,
     "etaSec": 420
@@ -531,11 +544,24 @@ Success: HTTP `201`. Coordinates in drivers, passenger pickups/destinations, sto
 }
 ```
 
-The arrays contain all generated entities/results; the example shows one element per array. `stops` list all pickups followed by the existing pooled route's drop-off order. HTTP `400` indicates invalid input, `422` means the requested population could not be snapped/routed in the loaded extract, and `503` means no local OSM graph is configured. Set `RIKZO_OSM_FILE` to a local OSM extract if the default `data/osm/delhi-bounded.osm.gz` does not cover the requested location. No external routing service is used.
+Driver statuses are `available`, `offline`, or `on_trip`; passenger counts are `1` or `2`. Unassigned passengers have `requestStatus: "unmatched"`. Each route contains ordered OSM node coordinates, stops, road distance, and ETA.
+
+Errors:
+
+- HTTP `400`: invalid request body, coordinates, counts, radius, or seed.
+- HTTP `422`: no valid snapped population, passenger road journey, or assignment road route could be generated.
+- HTTP `503`: the configured local OSM graph is unavailable.
+- HTTP `500`: unexpected internal error.
+
+Set `RIKZO_OSM_FILE` to a local extract if the default `data/osm/delhi-bounded.osm.gz` does not cover the requested location. No external routing service is used.
+
+### Read snapshot — `GET /api/simulation/:simulationId`
+
+Returns HTTP `200` with the same snapshot structure as start. A successful read refreshes the 30-minute inactivity expiry and returns the updated `expiresAt`.
 
 ### Restart — `POST /api/simulation/:simulationId/restart`
 
-Replaces the process-local state for that simulation instead of appending entities. An empty body repeats the prior center, counts, radius, and seed, generating the same locations and entity IDs. Send any start fields in the body to override them; omitted values retain the previous settings. HTTP `404` is returned if the simulation is not held by this backend process.
+Replaces the existing population instead of appending entities. An empty JSON object reuses the saved center, counts, radius, and seed. Request fields can override those values. Success is HTTP `200` with the same snapshot structure; missing or expired IDs return HTTP `404`.
 
 Postman requests are in [Rikzo-Simulation.postman_collection.json](./postman/Rikzo-Simulation.postman_collection.json).
 

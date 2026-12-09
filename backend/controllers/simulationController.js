@@ -11,4 +11,9 @@ async function restart(req, res) {
   return res.json(simulation);
 }
 
-module.exports = { start, restart };
+async function get(req, res) {
+  const simulation = req.app.locals.simulationRunService.get(req.params.simulationId);
+  return res.json(simulation);
+}
+
+module.exports = { start, restart, get };

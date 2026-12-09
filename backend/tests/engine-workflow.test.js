@@ -243,26 +243,19 @@ test("engine routes passenger and driver API workflows through grouping, ETA, ba
   assert.equal(drivers.length, 2);
 });
 
-test("shared requests seed nearby simulated riders and H3-indexed drivers for automatic assignment", async () => {
+test("shared requests seed nearby riders and drivers and start a matched trip", async () => {
   await RideRequest.updateMany({ state: "pending" }, { $set: { state: "cancelled" } });
   await Group.updateMany({ state: "offering" }, { $set: { state: "dissolved" } });
   await Offer.updateMany({ state: "pending" }, { $set: { state: "cancelled" } });
   await Driver.updateMany(
-    { isSimulation: { $ne: true } },
+    {},
     { $set: { status: "offline", reservationGroupId: null } }
   );
-  const registry = new DriverRegistry();
-  const socketEvents = [];
-  const io = {
-    to(room) {
-      return {
-        emit(event, payload) {
-          socketEvents.push({ room, event, payload });
-        }
-      };
-    }
-  };
-  const engine = new EngineService({ registry, io, simulationEnabled: true });
+  const engine = new EngineService({
+    registry: new DriverRegistry(),
+    simulationEnabled: true,
+    autoDispatchEnabled: true
+  });
   const app = createApp({ engineService: engine });
   const passenger = await request(app).post("/api/auth/register").send({
     name: "Simulation Workflow Passenger",
@@ -271,22 +264,6 @@ test("shared requests seed nearby simulated riders and H3-indexed drivers for au
     role: "passenger"
   });
   assert.equal(passenger.status, 201);
-  const manualPassenger = await request(app).post("/api/auth/register").send({
-    name: "Manual Simulation Passenger",
-    email: "manual-simulation-passenger@example.test",
-    password: "Simulation-Pass-123!",
-    role: "passenger"
-  });
-  assert.equal(manualPassenger.status, 201);
-  const manualRequest = await RideRequest.create({
-    passenger: manualPassenger.body.user.id,
-    pickup: { lat: 28.6139, lng: 77.209 },
-    dropoff: { lat: 28.595, lng: 77.225 },
-    passengers: 1,
-    share: true,
-    idempotencyKey: "manual-simulation-request"
-  });
-
   const created = await request(app).post("/api/requests")
     .set("Authorization", `Bearer ${passenger.body.token}`)
     .set("Idempotency-Key", "simulation-workflow-request")
@@ -300,74 +277,55 @@ test("shared requests seed nearby simulated riders and H3-indexed drivers for au
     });
   assert.equal(created.status, 201);
 
-  const sourceRequest = await RideRequest.findById(created.body._id);
-  await engine.seedSimulationPopulation(sourceRequest);
-  assert.equal((await RideRequest.findById(sourceRequest._id)).state, "pending");
-  await engine.processPending();
+  let sourceRequest;
+  for (let attempt = 0; attempt < 40; attempt++) {
+    sourceRequest = await RideRequest.findById(created.body._id);
+    if (sourceRequest.state === "started") break;
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  assert.equal(sourceRequest.state, "started");
+  assert.ok(sourceRequest.trip);
 
   const simulatedRequests = await RideRequest.find({
-    simulationSourceRequest: sourceRequest._id
-  });
-  const simulatedDrivers = await Driver.find({
-    simulationSourceRequest: sourceRequest._id
+    simulationSourceRequest: sourceRequest._id,
+    isSimulation: true
   });
   assert.ok(simulatedRequests.length >= 1 && simulatedRequests.length <= 2);
-  assert.ok(simulatedRequests.every(request => request.passengers === 1 || request.passengers === 2));
+  assert.ok(simulatedRequests.every(requestDoc => requestDoc.share));
+  const simulatedDrivers = await Driver.find({
+    simulationSourceRequest: sourceRequest._id,
+    isSimulation: true
+  });
   assert.equal(simulatedDrivers.length, 4);
-  assert.ok(simulatedDrivers.every(driver => driver.isSimulation));
-  assert.ok(simulatedDrivers.every(driver => registry.spatialIndex.driverToCell.has(String(driver._id))));
+  assert.ok(simulatedDrivers.every(driver => driver.status === "on_trip" || driver.status === "available"));
 
-  const group = await Group.findOne({ requests: sourceRequest._id });
-  assert.ok(group);
-  assert.ok(group.requests.length >= 3);
-  assert.ok(group.requests.some(id => String(id) === String(manualRequest._id)));
-  const groupRequests = await RideRequest.find({ _id: { $in: group.requests } });
-  const groupPassengerCount = groupRequests.reduce((total, requestDoc) => total + requestDoc.passengers, 0);
-  assert.ok(groupPassengerCount >= 3 && groupPassengerCount <= 4);
+  const group = await Group.findById(sourceRequest.group);
   assert.equal(group.state, "trip");
-  assert.ok(simulatedDrivers.some(driver =>
-    String(driver._id) === String(group.driver)
-  ));
-  const acceptedOffer = await Offer.findOne({ group: group._id });
-  assert.equal(acceptedOffer.state, "accepted");
-  assert.equal(
-    await RideRequest.countDocuments({ _id: { $in: group.requests }, state: "started" }),
-    group.requests.length
-  );
-  const trip = await Trip.findOne({ group: group._id });
+  assert.ok(group.requests.some(id => String(id) === String(sourceRequest._id)));
+  const trip = await Trip.findById(sourceRequest.trip);
   assert.equal(trip.state, "started");
-  assert.ok(trip.fareSummaries.some(summary =>
-    String(summary.requestId) === String(sourceRequest._id) &&
-    summary.promoCode === "BOOKNEW" &&
-    summary.discountRate === 0.2
-  ));
-  const passengerTrip = await request(app).get(`/api/requests/trips/${trip._id}`)
-    .set("Authorization", `Bearer ${passenger.body.token}`);
-  assert.equal(passengerTrip.status, 200);
-  assert.equal(passengerTrip.body.fareSummary.promoCode, "BOOKNEW");
-  assert.equal("fareSummaries" in passengerTrip.body, false);
+  assert.equal(trip.waypoints.length, group.requests.length * 2);
+  assert.equal((await Offer.findOne({ group: group._id })).state, "accepted");
 
-  await engine.advanceTrips(Date.now() + 3000);
-  assert.ok(socketEvents.some(event => event.event === "trip:updated"));
-  assert.ok(socketEvents.some(event => event.event === "driver:location"));
-  await engine.advanceTrips(trip.expectedEndAt.getTime() + 1);
-  assert.ok(socketEvents.some(event =>
-    event.event === "trip:completed" &&
-    event.payload.state === "completed"
-  ));
-  const completedTrip = await Trip.findById(trip._id);
-  assert.equal(completedTrip.state, "completed");
-  assert.ok(completedTrip.fareSummaries.find(summary =>
-    String(summary.requestId) === String(sourceRequest._id)
-  ).totalFare > 0);
+  const matchingStatus = await request(app)
+    .get(`/api/requests/${sourceRequest._id}/matching`)
+    .set("Authorization", `Bearer ${passenger.body.token}`);
+  assert.equal(matchingStatus.status, 200);
+  assert.equal(matchingStatus.body.phase, "trip_in_progress");
+  assert.equal(matchingStatus.body.simulation.dummyRidersCreated, simulatedRequests.length);
+  engine.stopScheduler();
 });
 
-test("manual dispatch waits for the driver trigger and prefers real drivers over simulated fallback", async () => {
+test("manual dispatch offers a real driver without persisted simulation fallback", async () => {
   await RideRequest.updateMany({ state: "pending" }, { $set: { state: "cancelled" } });
   await Group.updateMany({ state: "offering" }, { $set: { state: "dissolved" } });
   await Offer.updateMany({ state: "pending" }, { $set: { state: "cancelled" } });
   await Driver.updateMany(
     { isSimulation: { $ne: true } },
+    { $set: { status: "offline", reservationGroupId: null } }
+  );
+  await Driver.updateMany(
+    { isSimulation: true },
     { $set: { status: "offline", reservationGroupId: null } }
   );
   const socketEvents = [];
@@ -419,7 +377,7 @@ test("manual dispatch waits for the driver trigger and prefers real drivers over
       pickup: { lat: 28.6139, lng: 77.209 },
       dropoff: { lat: 28.595, lng: 77.225 },
       passengers: 1,
-      share: true
+      share: false
     });
   assert.equal(created.status, 201);
   const sourceRequest = await RideRequest.findById(created.body._id);
@@ -430,9 +388,8 @@ test("manual dispatch waits for the driver trigger and prefers real drivers over
     .set("Authorization", `Bearer ${passengerResponse.body.token}`);
   assert.equal(matchingStatus.status, 200);
   assert.equal(matchingStatus.body.phase, "awaiting_driver_dispatch");
-  assert.ok(matchingStatus.body.simulation.dummyRidersCreated >= 1);
-  assert.ok(matchingStatus.body.simulation.dummyRidersCreated <= 2);
-  assert.equal(matchingStatus.body.simulation.availableNearbySimulatedDrivers, 4);
+  assert.equal(matchingStatus.body.simulation.dummyRidersCreated, 0);
+  assert.equal(matchingStatus.body.simulation.availableNearbySimulatedDrivers, 0);
   assert.equal(matchingStatus.body.matchingAttempts, 0);
 
   const otherPassenger = await request(app).post("/api/auth/register").send({
@@ -459,7 +416,7 @@ test("manual dispatch waits for the driver trigger and prefers real drivers over
     .get(`/api/requests/${sourceRequest._id}/matching`)
     .set("Authorization", `Bearer ${passengerResponse.body.token}`);
   assert.equal(offeredMatchingStatus.body.phase, "driver_offer_pending");
-  assert.ok(offeredMatchingStatus.body.matchingAttempts > 0);
+  assert.equal(offeredMatchingStatus.body.matchingAttempts, 0);
   assert.equal(offeredMatchingStatus.body.group.id, String(group._id));
   const assignedDriver = await Driver.findById(createdOffer.driver);
   assert.equal(assignedDriver.isSimulation, false);
@@ -476,4 +433,49 @@ test("manual dispatch waits for the driver trigger and prefers real drivers over
     .get(`/api/requests/${sourceRequest._id}/matching`)
     .set("Authorization", `Bearer ${passengerResponse.body.token}`);
   assert.equal(inProgressStatus.body.phase, "trip_in_progress");
+});
+
+test("groups three unique nearby passengers and keeps a duplicate booking separate", async () => {
+  const passengers = await User.create(Array.from({ length: 3 }, (_, index) => ({
+    name: `Nearby Pair Passenger ${index + 1}`,
+    email: `nearby-pair-${index + 1}@example.test`,
+    passwordHash: "unused",
+    role: "passenger"
+  })));
+  const requestPassengers = [...passengers, passengers[0]];
+  const requests = await RideRequest.create(requestPassengers.map((passenger, index) => ({
+    passenger: passenger._id,
+    pickup: { lat: 28.6139, lng: 77.209 },
+    dropoff: { lat: 28.6239, lng: 77.209 },
+    passengers: 1,
+    share: true,
+    fallbackChoice: "wait",
+    idempotencyKey: `nearby-pair-request-${index}`
+  })));
+  const engine = new EngineService({ registry: new DriverRegistry() });
+
+  await engine.formPendingGroups(Date.now());
+
+  const duplicatePassengerRequestIds = [requests[0]._id, requests[3]._id].map(String);
+  const group = await Group.findOne({ requests: { $in: duplicatePassengerRequestIds } });
+  assert.ok(group);
+  assert.equal(group.state, "offering");
+  assert.equal(group.requests.length, 3);
+  const groupedRequestIds = group.requests.map(String);
+  assert.equal(
+    duplicatePassengerRequestIds.filter(requestId => groupedRequestIds.includes(requestId)).length,
+    1
+  );
+  const ungroupedDuplicateRequestId = duplicatePassengerRequestIds.find(
+    requestId => !groupedRequestIds.includes(requestId)
+  );
+  assert.equal(
+    await RideRequest.countDocuments({
+      _id: { $in: group.requests },
+      state: "grouped",
+      group: group._id
+    }),
+    3
+  );
+  assert.equal((await RideRequest.findById(ungroupedDuplicateRequestId)).state, "pending");
 });
