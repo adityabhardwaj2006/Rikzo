@@ -25,6 +25,7 @@ const MAX_GENERATION_ATTEMPTS = 8;
 const MAX_PASSENGER_LOCATION_ATTEMPTS = 32;
 const MAX_STORED_SIMULATIONS = 20;
 const MAX_SNAP_DISTANCE_KM = 1;
+const SIMULATION_TTL_MS = 30 * 60 * 1000;
 
 function simulationError(message, statusCode) {
   return Object.assign(new Error(message), { statusCode });
@@ -104,7 +105,15 @@ function snapLocation(location, snapper, center, radiusKm) {
 
 function routeLeg(provider, graph, from, to) {
   const result = provider.estimate(from, to, { includeRoute: true, objective: "time" });
-  if (!result.found || !Array.isArray(result.routeNodeIds)) return null;
+  if (
+    !result.found ||
+    !Array.isArray(result.routeNodeIds) ||
+    result.routeNodeIds.length === 0 ||
+    !Number.isFinite(result.distanceKm) ||
+    result.distanceKm < 0 ||
+    !Number.isFinite(result.etaSec) ||
+    result.etaSec < 0
+  ) return null;
   return {
     coordinates: result.routeNodeIds.map(id => {
       const node = graph.getNode(id);
@@ -142,6 +151,7 @@ function buildAssignmentRoute(provider, graph, assignment) {
     etaSecTotal += leg.etaSec;
     current = stop.location;
   }
+  if (coordinates.length < 2 || distanceKmTotal <= 0 || etaSecTotal <= 0) return null;
   return {
     id: `${assignment.driver.id}_route`,
     driverId: assignment.driver.id,
@@ -153,11 +163,18 @@ function buildAssignmentRoute(provider, graph, assignment) {
   };
 }
 
-function generatePopulation(simulationId, config, provider, attempt) {
+function generatePopulation(
+  simulationId,
+  config,
+  provider,
+  attempt,
+  snapper = createCoordinateSnapper(provider.graph, {
+    maxDistanceKm: MAX_SNAP_DISTANCE_KM
+  })
+) {
   const { userLocation: center, driverCount, passengerCount, radiusKm, seed } = config;
   const attemptSeed = (seed + Math.imul(attempt, 0x9e3779b9)) >>> 0;
   const graph = provider.graph;
-  const snapper = createCoordinateSnapper(graph, { maxDistanceKm: MAX_SNAP_DISTANCE_KM });
   const now = Date.now();
   const sharedRouteRandom = mulberry32((attemptSeed ^ 0xc2b2ae35) >>> 0);
   const sharedRouteBearing = sharedRouteRandom() * 360;
@@ -173,12 +190,12 @@ function generatePopulation(simulationId, config, provider, attempt) {
   for (let index = 0; index < driversSource.length; index++) {
     const source = driversSource[index];
     const location = snapLocation(source, snapper, center, radiusKm);
-    if (!location) return null;
+    if (!location) return { failure: "population" };
     drivers.push({
       id: `${simulationId}_driver_${String(index + 1).padStart(3, "0")}`,
       name: `Simulated Driver ${index + 1}`,
       location,
-      status: source.status === "available" ? "available" : "on_trip",
+      status: source.status,
       capacity: source.capacity,
       headingDeg: source.headingDeg,
       speedKmh: source.speedKmh,
@@ -215,12 +232,21 @@ function generatePopulation(simulationId, config, provider, attempt) {
       }
       const pickup = snapLocation(source.pickup, snapper, center, radiusKm);
       const dropoff = snapLocation(source.dropoff, snapper, center, radiusKm);
-      if (pickup && dropoff && provider.estimate(pickup, dropoff).found) {
+      const journey = pickup && dropoff
+        ? provider.estimate(pickup, dropoff)
+        : null;
+      if (
+        pickup &&
+        dropoff &&
+        journey?.found &&
+        Number.isFinite(journey.distanceKm) &&
+        journey.distanceKm > 0
+      ) {
         request = { source, pickup, dropoff };
         break;
       }
     }
-    if (!request) return null;
+    if (!request) return { failure: "passenger_route" };
     const { source, pickup, dropoff } = request;
     passengers.push({
       id: `${simulationId}_passenger_${String(index + 1).padStart(3, "0")}`,
@@ -330,7 +356,7 @@ function generatePopulation(simulationId, config, provider, attempt) {
       ...candidate,
       driver
     });
-    if (!route) return null;
+    if (!route) return { failure: "road_route" };
     const passengerIds = candidate.group.map(rider => rider.id);
     assignments.push({
       driverId,
@@ -361,11 +387,37 @@ class SimulationRunService {
   }
 
   async run(simulationId, config) {
+    this.removeExpired();
     const provider = getRoadProvider(this.graphEtaProvider, this.roadGraphPath);
     this.graphEtaProvider = provider;
+    const snapper = createCoordinateSnapper(provider.graph, {
+      maxDistanceKm: MAX_SNAP_DISTANCE_KM
+    });
+    const centerSnap = snapper.snap(config.userLocation);
+    if (!centerSnap.found) {
+      if (centerSnap.reason === "outside_graph_extent") {
+        throw simulationError(
+          "Selected location is outside loaded OSM road network coverage",
+          422
+        );
+      }
+      if (centerSnap.reason === "outside_maximum_snap_distance") {
+        throw simulationError(
+          `No accessible OSM road node is within ${MAX_SNAP_DISTANCE_KM} km of selected location`,
+          422
+        );
+      }
+      throw simulationError("Loaded OSM graph contains no accessible road nodes", 422);
+    }
+
+    let lastFailure = "population";
     for (let attempt = 0; attempt < MAX_GENERATION_ATTEMPTS; attempt++) {
-      const result = generatePopulation(simulationId, config, provider, attempt);
-      if (result) {
+      const result = generatePopulation(simulationId, config, provider, attempt, snapper);
+      if (result.failure) {
+        lastFailure = result.failure;
+      } else {
+        const now = Date.now();
+        const existing = this.simulations.get(simulationId);
         const simulation = {
           success: true,
           simulationId,
@@ -376,20 +428,30 @@ class SimulationRunService {
             radiusKm: config.radiusKm,
             seed: config.seed
           },
+          createdAt: existing?.snapshot.createdAt || new Date(now).toISOString(),
+          updatedAt: new Date(now).toISOString(),
+          expiresAt: new Date(now + SIMULATION_TTL_MS).toISOString(),
           ...result
         };
+        this.removeExpired(now);
         if (!this.simulations.has(simulationId) &&
           this.simulations.size >= MAX_STORED_SIMULATIONS) {
           this.simulations.delete(this.simulations.keys().next().value);
         }
-        this.simulations.set(simulationId, simulation);
-        return simulation;
+        this.simulations.delete(simulationId);
+        this.simulations.set(simulationId, {
+          snapshot: simulation,
+          expiresAtMs: now + SIMULATION_TTL_MS
+        });
+        return structuredClone(simulation);
       }
     }
-    throw simulationError(
-      "Could not generate a complete simulation inside the loaded OSM road graph; reduce the radius or choose a covered location",
-      422
-    );
+    const messages = {
+      population: "Insufficient accessible OSM roads within the configured radius to generate the requested population",
+      passenger_route: "Could not generate passenger journeys with valid Dijkstra road routes",
+      road_route: "No valid Dijkstra road routes could be generated for the assignments"
+    };
+    throw simulationError(messages[lastFailure], 422);
   }
 
   start(input) {
@@ -397,9 +459,29 @@ class SimulationRunService {
     return this.run(`sim_${crypto.randomUUID()}`, config);
   }
 
+  get(simulationId) {
+    const now = Date.now();
+    this.removeExpired(now);
+    const record = this.simulations.get(simulationId);
+    if (!record) {
+      throw simulationError("Simulation not found or expired", 404);
+    }
+
+    record.expiresAtMs = now + SIMULATION_TTL_MS;
+    record.snapshot.expiresAt = new Date(record.expiresAtMs).toISOString();
+    this.simulations.delete(simulationId);
+    this.simulations.set(simulationId, record);
+    return structuredClone(record.snapshot);
+  }
+
+  removeExpired(now = Date.now()) {
+    for (const [simulationId, record] of this.simulations) {
+      if (record.expiresAtMs <= now) this.simulations.delete(simulationId);
+    }
+  }
+
   restart(simulationId, input = {}) {
-    const current = this.simulations.get(simulationId);
-    if (!current) throw simulationError("Simulation not found", 404);
+    const current = this.get(simulationId);
     const config = normalizeConfig(input, {
       userLocation: current.userLocation,
       ...current.config

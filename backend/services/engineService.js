@@ -218,10 +218,17 @@ class EngineService {
       try { await this.createGroup([request]); }
       catch (error) { if (error.statusCode !== 409) throw error; }
     }
+    const passengersInPool = new Set();
     const pool = pending
       .filter(request => !fallbackSolo.some(soloRequest => String(soloRequest._id) === String(request._id)))
+      .filter(request => {
+        const passengerId = String(request.passenger);
+        if (passengersInPool.has(passengerId)) return false;
+        passengersInPool.add(passengerId);
+        return true;
+      })
       .map(toEngineRequest);
-    const groupingCfg = { ...this.cfg, minGroupPassengers: this.cfg.minGroupPassengers };
+    const groupingCfg = { ...this.cfg, minGroupPassengers: 2 };
     while (pool.length) {
       const selected = formGroup(pool, now, groupingCfg);
       if (!selected) break;

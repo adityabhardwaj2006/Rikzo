@@ -1,7 +1,7 @@
 {
   "info": {
     "name": "Rikzo Location Simulation",
-    "description": "Start and restart process-local ride-pooling simulations. Uses only the backend's local OSM graph.",
+    "description": "Start, read, and restart process-local ride-pooling simulations. Uses only the backend's local OSM graph.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [
@@ -18,7 +18,7 @@
         ],
         "body": {
           "mode": "raw",
-          "raw": "{\n  \"userLocation\": { \"lat\": 28.6139, \"lng\": 77.209 },\n  \"driverCount\": 12,\n  \"passengerCount\": 8,\n  \"radiusKm\": 3,\n  \"seed\": 42\n}"
+          "raw": "{\n  \"userLocation\": { \"lat\": 28.6139, \"lng\": 77.209 },\n  \"driverCount\": 10,\n  \"passengerCount\": 15,\n  \"radiusKm\": 3,\n  \"seed\": 42\n}"
         },
         "url": {
           "raw": "{{baseUrl}}/api/simulation/start",
@@ -39,6 +39,17 @@
           }
         }
       ]
+    },
+    {
+      "name": "Get simulation snapshot",
+      "request": {
+        "method": "GET",
+        "url": {
+          "raw": "{{baseUrl}}/api/simulation/{{simulationId}}",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "simulation", "{{simulationId}}"]
+        }
+      }
     },
     {
       "name": "Restart simulation with original seed and settings",

@@ -12,7 +12,7 @@ function createApp({ engineService = null, simulationRunService = null } = {}) {
   const app = express();
   app.locals.engineService = engineService;
   app.locals.simulationRunService = simulationRunService ||
-    new SimulationRunService({ graphEtaProvider: engineService?.etaProvider || null });
+    new SimulationRunService();
   app.use(express.json({ limit: "1mb" }));
   app.get("/health", (req, res) => res.json({
     http: "running",
