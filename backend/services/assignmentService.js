@@ -299,6 +299,19 @@ async function loadLifecycleState(tripId, driverId) {
 async function advancePersistentTrip(tripId, driverId, now = Date.now()) {
   const runtime = await loadLifecycleState(tripId, driverId);
   const previousUpdatedAt = runtime.tripDoc.lastUpdatedAt || runtime.tripDoc.startedAt;
+  if (now < runtime.runtimeTrip.lastUpdatedAt) {
+    return {
+      status: runtime.tripDoc.state,
+      tripId: String(runtime.tripDoc._id),
+      lastLocation: runtime.tripDoc.lastLocation,
+      distanceTravelledKm: runtime.tripDoc.distanceTravelledKm || 0,
+      remainingDistanceKm: Math.max(0, runtime.tripDoc.totalDistanceKm - (runtime.tripDoc.distanceTravelledKm || 0)),
+      speedKmh: runtime.tripDoc.speedKmh,
+      totalDistanceKm: runtime.tripDoc.totalDistanceKm,
+      expectedEndAt: runtime.tripDoc.expectedEndAt,
+      fareSummaries: runtime.tripDoc.fareSummaries
+    };
+  }
   const engineResult = tripLifecycle.advanceTrip({
     state: runtime.state,
     registry: runtime.engineRegistry,
@@ -551,7 +564,7 @@ async function synchronizePassengerGroupLeases() {
   );
   for (const [passengerId, groupId] of passengerGroups) {
     const result = await User.updateOne(
-      { _id: passengerId, role: "passenger", $or: [{ activeGroupId: null }, { activeGroupId: groupId }] },
+      { _id: passengerId, role: "passenger" },
       { $set: { activeGroupId: groupId } }
     );
     if (!result.matchedCount) {

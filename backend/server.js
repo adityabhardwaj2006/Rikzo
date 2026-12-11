@@ -37,7 +37,7 @@ if (require.main === module) {
     } else if (error?.name === "MongoParseError") {
       console.error("MongoDB connection failed: invalid MONGODB_URI.");
     } else {
-      console.error(`Server startup failed: ${error?.name || "UnknownError"}`);
+      console.error(`Server startup failed: ${error?.message || error?.name || "UnknownError"}`);
     }
     process.exit(1);
   });

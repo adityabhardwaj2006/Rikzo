@@ -9,6 +9,11 @@ const { assertCoordinates, distanceKm } = require("../utilities/coordinates");
 const { groupCompatible } = require("../../src/grouping");
 const { toEngineRequest } = require("../services/engineAdapter");
 const { cancelRideRequest } = require("../services/assignmentService");
+const ROAD_COVERAGE = { minLat: 28.3772, maxLat: 28.8871, minLng: 76.8238, maxLng: 77.3851 };
+function inCoverage(p) {
+  return p.lat >= ROAD_COVERAGE.minLat && p.lat <= ROAD_COVERAGE.maxLat &&
+         p.lng >= ROAD_COVERAGE.minLng && p.lng <= ROAD_COVERAGE.maxLng;
+}
 
 function scheduleEngineProcessing(req, request) {
   const engineService = req.app.locals.engineService;
@@ -28,6 +33,10 @@ async function createRequest(req, res) {
   if (!key) return res.status(400).json({ error: "Idempotency-Key header required" });
   const pickup = assertCoordinates(req.body.pickup?.lat, req.body.pickup?.lng);
   const dropoff = assertCoordinates(req.body.dropoff?.lat, req.body.dropoff?.lng);
+  const engine = req.app.locals.engineService;
+  if (engine?.etaProvider && process.env.RIKZO_REQUIRE_COVERAGE !== "false" && !inCoverage(pickup)) {
+    return res.status(422).json({ error: "Pickup is outside the Delhi road network this backend can route" });
+  }
   const passengers = Number(req.body.passengers || 1);
   if (!Number.isInteger(passengers) || passengers < 1 || passengers > 2) return res.status(400).json({ error: "Invalid passenger count" });
   if (req.body.promoCode != null && typeof req.body.promoCode !== "string") {
@@ -228,4 +237,57 @@ async function getTrip(req, res) {
   return res.json(response);
 }
 
-module.exports = { createRequest, getRequest, getMatchingStatus, cancelRequest, getGroup, getTrip };
+async function getLive(req, res) {
+  const request = await RideRequest.findOne({ _id: req.params.id, passenger: req.user._id });
+  if (!request) return res.status(404).json({ error: "Request not found" });
+  const engine = req.app.locals.engineService;
+  const group = request.group ? await Group.findById(request.group) : null;
+  const trip = request.trip ? await Trip.findById(request.trip) : null;
+  const members = group
+    ? await RideRequest.find({ _id: { $in: group.requests } }).select("pickup dropoff passengers isSimulation")
+    : [request];
+
+  const pickupIds = group?.route?.pickupOrderIds ?? members.map(m => String(m._id));
+  const ordered = [...members].sort((a, b) =>
+    pickupIds.indexOf(String(a._id)) - pickupIds.indexOf(String(b._id)));
+  const point = p => ({ lat: p.lat, lng: p.lng, address: p.address ?? null });
+  const riders = ordered.map((m, i) => ({
+    requestId: String(m._id), label: `R${i + 1}`,
+    isYou: String(m._id) === String(request._id),
+    isSimulated: Boolean(m.isSimulation), passengers: m.passengers,
+    pickup: point(m.pickup), dropoff: point(m.dropoff)
+  }));
+  const byId = new Map(riders.map(r => [r.requestId, r]));
+  const stops = group?.route ? [
+    ...(group.route.pickupOrderIds || []).map(id => ({ type: "pickup", rider: byId.get(id) })),
+    ...(group.route.orderIds || []).map(id => ({ type: "dropoff", rider: byId.get(id) }))
+  ].filter(s => s.rider).map(s => ({
+    type: s.type, requestId: s.rider.requestId, label: s.rider.label,
+    location: s.type === "pickup" ? s.rider.pickup : s.rider.dropoff
+  })) : [];
+
+  let driver = null;
+  const driverId = trip?.driver || group?.driver;
+  if (driverId) {
+    const d = await Driver.findById(driverId).select("vehicleNumber isSimulation status location");
+    if (d) {
+      const loc = trip?.lastLocation?.lat != null ? trip.lastLocation : d.location;
+      driver = {
+        id: String(d._id), vehicleNumber: d.vehicleNumber, isSimulated: Boolean(d.isSimulation),
+        status: d.status, location: loc?.lat != null ? { lat: loc.lat, lng: loc.lng } : null
+      };
+    }
+  }
+
+  const start = trip?.startLocation?.lat != null ? trip.startLocation : driver?.location;
+  const route = engine && start && stops.length
+    ? engine.roadRoute(String(group._id), start, stops.map(s => s.location)) : null;
+
+  return res.json({
+    requestId: String(request._id), requestState: request.state, groupState: group?.state ?? null,
+    riders, driver, stops, route: route || [],
+    trip: trip ? { id: String(trip._id), state: trip.state,
+      distanceTravelledKm: trip.distanceTravelledKm, totalDistanceKm: trip.totalDistanceKm } : null
+  });
+}
+module.exports = { createRequest, getRequest, getMatchingStatus, cancelRequest, getGroup, getTrip, getLive };

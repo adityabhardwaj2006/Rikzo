@@ -290,14 +290,16 @@ test("shared requests seed nearby riders and drivers and start a matched trip", 
     simulationSourceRequest: sourceRequest._id,
     isSimulation: true
   });
-  assert.ok(simulatedRequests.length >= 1 && simulatedRequests.length <= 2);
+  assert.ok(simulatedRequests.length >= 5 && simulatedRequests.length <= 8);
   assert.ok(simulatedRequests.every(requestDoc => requestDoc.share));
   const simulatedDrivers = await Driver.find({
     simulationSourceRequest: sourceRequest._id,
     isSimulation: true
   });
-  assert.equal(simulatedDrivers.length, 4);
-  assert.ok(simulatedDrivers.every(driver => driver.status === "on_trip" || driver.status === "available"));
+  assert.ok(simulatedDrivers.length >= 3 && simulatedDrivers.length <= 4);
+  assert.ok(simulatedDrivers.every(driver =>
+    ["available", "reserved", "on_trip"].includes(driver.status)
+  ));
 
   const group = await Group.findById(sourceRequest.group);
   assert.equal(group.state, "trip");

@@ -63,6 +63,33 @@ class EngineService {
 
   setSocketServer(io) { this.io = io; }
 
+  roadRoute(cacheKey, start, targets) {
+    if (!this.etaProvider) return null;
+    this.routeCache ??= new Map();
+    const key = `${cacheKey}:${start.lat.toFixed(5)},${start.lng.toFixed(5)}`;
+    if (this.routeCache.has(key)) return this.routeCache.get(key);
+    let result = null;
+    try {
+      const graph = this.etaProvider.graph;
+      let current = { lat: start.lat, lng: start.lng };
+      const coords = [current];
+      for (const t of targets) {
+        const leg = this.etaProvider.estimate(current, { lat: t.lat, lng: t.lng },
+          { includeRoute: true, objective: "time" });
+        if (!leg.found || !leg.routeNodeIds?.length) { coords.length = 0; break; }
+        for (const id of leg.routeNodeIds) {
+          const n = graph.getNode(id);
+          if (n) coords.push({ lat: n.lat, lng: n.lng });
+        }
+        current = { lat: t.lat, lng: t.lng };
+      }
+      result = coords.length > 1 ? coords : null;
+    } catch { result = null; }
+    if (this.routeCache.size >= 200) this.routeCache.delete(this.routeCache.keys().next().value);
+    this.routeCache.set(key, result);
+    return result;
+  }
+
   async refreshRegistry() {
     const drivers = await Driver.find({});
     this.registry.clear();
@@ -228,7 +255,7 @@ class EngineService {
         return true;
       })
       .map(toEngineRequest);
-    const groupingCfg = { ...this.cfg, minGroupPassengers: 2 };
+    const groupingCfg = { ...this.cfg, minGroupPassengers: 4 };
     while (pool.length) {
       const selected = formGroup(pool, now, groupingCfg);
       if (!selected) break;

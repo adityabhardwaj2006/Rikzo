@@ -12,7 +12,7 @@ const RideRequest = require("../models/RideRequest");
 const Group = require("../models/Group");
 const Offer = require("../models/Offer");
 const Trip = require("../models/Trip");
-const { reserveOffer, rejectOffer, dissolveGroup, recoverOrphans } = require("../services/assignmentService");
+const { reserveOffer, rejectOffer, dissolveGroup, recoverOrphans, synchronizePassengerGroupLeases, advancePersistentTrip } = require("../services/assignmentService");
 const { canJoinRoom } = require("../sockets/socketServer");
 const { updateDriverLocation } = require("../services/locationService");
 const { EngineService } = require("../services/engineService");
@@ -42,6 +42,103 @@ test("health reports HTTP and MongoDB status", async () => {
   const legacyHealth = await request(app).get("/health");
   assert.equal(legacyHealth.status, 200);
   assert.deepEqual(legacyHealth.body, { http: "running", mongodb: "connected" });
+});
+
+test("startup restores a passenger lease to its active group", async () => {
+  const passenger = await User.create({
+    name: "Lease Recovery Passenger",
+    email: "lease-recovery-passenger@example.test",
+    passwordHash: "unused",
+    role: "passenger"
+  });
+  const requestDoc = await RideRequest.create({
+    passenger: passenger._id,
+    pickup: { lat: 28.6139, lng: 77.209 },
+    dropoff: { lat: 28.5355, lng: 77.391 },
+    passengers: 1,
+    idempotencyKey: "lease-recovery-request"
+  });
+  const group = await Group.create({
+    requests: [requestDoc._id],
+    state: "forming",
+    pickup: requestDoc.pickup,
+    dropoff: requestDoc.dropoff
+  });
+  const staleGroup = await Group.create({
+    requests: [],
+    state: "completed",
+    pickup: requestDoc.pickup,
+    dropoff: requestDoc.dropoff
+  });
+  await User.updateOne({ _id: passenger._id }, { $set: { activeGroupId: staleGroup._id } });
+
+  assert.ok(await synchronizePassengerGroupLeases() >= 1);
+  assert.equal(String((await User.findById(passenger._id)).activeGroupId), String(group._id));
+});
+
+test("trip advancement tolerates a persisted timestamp ahead of the server clock", async () => {
+  const passenger = await User.create({
+    name: "Clock Regression Passenger",
+    email: "clock-regression-passenger@example.test",
+    passwordHash: "unused",
+    role: "passenger"
+  });
+  const requestDoc = await RideRequest.create({
+    passenger: passenger._id,
+    pickup: { lat: 28.6139, lng: 77.209 },
+    dropoff: { lat: 28.5355, lng: 77.391 },
+    passengers: 1,
+    state: "started",
+    idempotencyKey: "clock-regression-request"
+  });
+  const group = await Group.create({
+    requests: [requestDoc._id],
+    state: "trip",
+    pickup: requestDoc.pickup,
+    dropoff: requestDoc.dropoff,
+    route: {
+      pickupOrderIds: [String(requestDoc._id)],
+      orderIds: [String(requestDoc._id)],
+      totalDistance: 1
+    }
+  });
+  const driverUser = await User.create({
+    name: "Clock Regression Driver",
+    email: "clock-regression-driver@example.test",
+    passwordHash: "unused",
+    role: "driver"
+  });
+  const driver = await Driver.create({
+    user: driverUser._id,
+    vehicleNumber: "DL-CLOCK-1",
+    capacity: 4,
+    status: "on_trip",
+    location: { lat: 28.6139, lng: 77.209, heartbeatAt: new Date() }
+  });
+  const futureUpdateAt = new Date(Date.now() + 60_000);
+  const trip = await Trip.create({
+    group: group._id,
+    driver: driver._id,
+    requests: [requestDoc._id],
+    state: "started",
+    startedAt: new Date(Date.now() - 1_000),
+    expectedEndAt: new Date(Date.now() + 120_000),
+    lastUpdatedAt: futureUpdateAt,
+    startLocation: requestDoc.pickup,
+    lastLocation: requestDoc.pickup,
+    waypoints: [requestDoc.pickup, requestDoc.dropoff],
+    totalDistanceKm: 1,
+    speedKmh: 25,
+    estimatedDurationMs: 120_000,
+    passengerCount: 1,
+    emptyDistanceKm: 0
+  });
+  await RideRequest.updateOne({ _id: requestDoc._id }, { $set: { group: group._id, trip: trip._id } });
+
+  const result = await advancePersistentTrip(trip._id, driver._id, Date.now());
+
+  assert.equal(result.status, "started");
+  assert.equal((await Trip.findById(trip._id)).lastUpdatedAt.getTime(), futureUpdateAt.getTime());
 });
 
 test("rejects invalid coordinates", () => {

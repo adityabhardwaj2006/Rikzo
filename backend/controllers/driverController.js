@@ -29,7 +29,11 @@ async function setAvailability(req, res) {
 
 async function updateLocation(req, res) {
   const driver = await getMyDriver(req);
-  const updated = await updateDriverLocation(driver, req.body.lat, req.body.lng);
+  const lat = req.body.lat ?? driver.location?.lat;
+  const lng = req.body.lng ?? driver.location?.lng;
+  if (lat == null || lng == null) return res.status(400).json({ error: "Invalid coordinates" });
+  const updated = await updateDriverLocation(driver, lat, lng);
+
   req.app.locals.engineService?.registry.upsert(updated);
   await req.app.locals.engineService?.emitDriverLocation(updated, updated.location);
   if (req.app.locals.engineService?.autoDispatchEnabled) {

@@ -6,9 +6,10 @@ const RideRequest = require("../models/RideRequest");
 const User = require("../models/User");
 const { int, mulberry32 } = require("../../src/rng");
 
-const SIMULATED_RIDER_MIN_COUNT = 1;
-const SIMULATED_RIDER_MAX_COUNT = 2;
-const SIMULATED_DRIVER_COUNT = 4;
+const SIMULATED_RIDER_MIN_COUNT = 5;
+const SIMULATED_RIDER_MAX_COUNT = 8;
+const SIMULATED_DRIVER_MIN_COUNT = 3;
+const SIMULATED_DRIVER_MAX_COUNT = 4;
 const MIN_GROUP_PASSENGERS = 3;
 const DRIVER_CAPACITY = 4;
 let passwordHashPromise;
@@ -29,16 +30,10 @@ function createSimulatedRiders(request, seed, now) {
   const random = mulberry32(seed);
   const riderCount = int(random, SIMULATED_RIDER_MIN_COUNT, SIMULATED_RIDER_MAX_COUNT);
   const minPrimaryPassengerCount = Math.max(1, MIN_GROUP_PASSENGERS - request.passengers);
-  const maxPrimaryPassengerCount = riderCount === 1
-    ? Math.min(2, DRIVER_CAPACITY - request.passengers)
-    : minPrimaryPassengerCount;
-  const primaryPassengerCount = int(
-    random,
-    minPrimaryPassengerCount,
-    maxPrimaryPassengerCount
+  const passengerCounts = Array.from(
+    { length: riderCount },
+    (_, index) => index === 0 ? minPrimaryPassengerCount : 1
   );
-  const passengerCounts = [primaryPassengerCount];
-  if (riderCount === 2) passengerCounts.push(1);
   const tripDistance = haversineKm(
     request.pickup.lat,
     request.pickup.lng,
@@ -93,7 +88,8 @@ function createSimulatedRiders(request, seed, now) {
 
 function createSimulatedDrivers(request, seed) {
   const random = mulberry32((seed ^ 0x9e3779b9) >>> 0);
-  return Array.from({ length: SIMULATED_DRIVER_COUNT }, (_, index) => {
+  const driverCount = int(random, SIMULATED_DRIVER_MIN_COUNT, SIMULATED_DRIVER_MAX_COUNT);
+  return Array.from({ length: driverCount }, (_, index) => {
     const nearby = index < 2;
     const minDistanceKm = nearby ? 0.2 : 1.25;
     const maxDistanceKm = nearby ? 0.9 : 3.5;
@@ -139,7 +135,7 @@ async function seedSimulationPopulation(request) {
       const reusableDrivers = await Driver.find({
         isSimulation: true,
         status: "available"
-      }).sort({ updatedAt: 1 }).limit(SIMULATED_DRIVER_COUNT).session(session);
+      }).sort({ updatedAt: 1 }).limit(SIMULATED_DRIVER_MAX_COUNT).session(session);
       for (let index = 0; index < reusableDrivers.length; index++) {
         const location = drivers[index];
         await Driver.updateOne(

@@ -11,4 +11,6 @@ router.post("/:id/cancel", authorize("passenger"), asyncHandler(c.cancelRequest)
 router.get("/:id/group", authorize("passenger"), asyncHandler(c.getGroup));
 router.get("/trips/:id", authorize("passenger"), asyncHandler(c.getTrip));
 
+router.get("/:id/live", authorize("passenger"), asyncHandler(c.getLive));
+
 module.exports = router;
