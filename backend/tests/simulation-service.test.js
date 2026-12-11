@@ -9,6 +9,7 @@ const { SimulationRunService, generatePopulation, normalizeConfig } =
   require("../services/simulationRunService");
 const { createSimulatedDrivers, createSimulatedRiders } =
   require("../services/simulationService");
+const { formSourceAnchoredGroup } = require("../services/engineService");
 const { distanceKm } = require("../utilities/coordinates");
 const { formGroup, groupCompatible } = require("../../src/grouping");
 const { createSimulatorConfig } = require("../../src/simulator-config");
@@ -163,4 +164,42 @@ test("shared request simulation creates nearby compatible riders and drivers", (
 
   assert.deepEqual([...riderCounts].sort(), [5, 6, 7, 8]);
   assert.deepEqual(createSimulatedRiders({ ...source, share: false }, 42, 1000), []);
+});
+
+test("source-anchored matching always includes the initiating rider", () => {
+  const source = {
+    _id: "507f1f77bcf86cd799439011",
+    pickup: center,
+    dropoff: { lat: 28.595, lng: 77.225 },
+    passengers: 1,
+    share: true,
+    createdAt: new Date(1000),
+    simulationSeededAt: new Date(1000)
+  };
+  const riders = createSimulatedRiders(source, 42, 1000);
+  const requests = [
+    source,
+    ...riders.map((rider, index) => ({
+      ...rider,
+      _id: `507f1f77bcf86cd7994390${String(index).padStart(2, "0")}`,
+      simulationSourceRequest: source._id
+    }))
+  ];
+
+  const group = formSourceAnchoredGroup(
+    source,
+    requests,
+    1000,
+    { ...createSimulatorConfig(), minGroupPassengers: 4 }
+  );
+
+  assert.ok(group);
+  assert.ok(group.some(rider => rider.id === String(source._id)));
+  assert.ok(group.every(rider =>
+    rider.id === String(source._id) ||
+    requests.some(request =>
+      String(request._id) === rider.id &&
+      String(request.simulationSourceRequest) === String(source._id)
+    )
+  ));
 });

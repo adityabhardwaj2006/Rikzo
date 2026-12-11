@@ -20,6 +20,19 @@ const Trip = require("../models/Trip");
 const User = require("../models/User");
 const { advancePersistentTrip, rejectOffer, reserveOffer, startTrip } = require("./assignmentService");
 
+function formSourceAnchoredGroup(sourceRequest, requests, now, cfg) {
+  const sourceId = String(sourceRequest._id);
+  const related = requests.filter(request =>
+    String(request.simulationSourceRequest || "") === sourceId
+  );
+  if (!related.length) return null;
+  return formGroup(
+    [sourceRequest, ...related].map(toEngineRequest),
+    now,
+    cfg
+  );
+}
+
 class EngineService {
   constructor({
     registry,
@@ -216,7 +229,10 @@ class EngineService {
       catch (error) { if (error.statusCode !== 409) throw error; }
     }
 
-    const pending = await RideRequest.find({ ...passengerFilter, state: "pending", share: true }).sort({ createdAt: 1 }).limit(100);
+    const pending = await RideRequest.find({ ...passengerFilter, state: "pending", share: true })
+      .select("+simulationSeededAt")
+      .sort({ createdAt: 1 })
+      .limit(100);
     const nowMatching = pending.filter(request =>
       !request.lastMatchingAttemptAt ||
       now - new Date(request.lastMatchingAttemptAt).getTime() >= 5000
@@ -256,6 +272,25 @@ class EngineService {
       })
       .map(toEngineRequest);
     const groupingCfg = { ...this.cfg, minGroupPassengers: 4 };
+    const sourceRequests = pending.filter(request =>
+      request.simulationSeededAt && !request.isSimulation
+    );
+    for (const sourceRequest of sourceRequests) {
+      const selected = formSourceAnchoredGroup(
+        sourceRequest,
+        pending,
+        now,
+        groupingCfg
+      );
+      if (!selected) continue;
+      const selectedIds = new Set(selected.map(rider => rider.id));
+      const docs = pending.filter(request => selectedIds.has(String(request._id)));
+      try { await this.createGroup(docs); }
+      catch (error) { if (error.statusCode !== 409) throw error; }
+      for (let index = pool.length - 1; index >= 0; index--) {
+        if (selectedIds.has(pool[index].id)) pool.splice(index, 1);
+      }
+    }
     while (pool.length) {
       const selected = formGroup(pool, now, groupingCfg);
       if (!selected) break;
@@ -607,4 +642,4 @@ class EngineService {
   }
 }
 
-module.exports = { EngineService };
+module.exports = { EngineService, formSourceAnchoredGroup };

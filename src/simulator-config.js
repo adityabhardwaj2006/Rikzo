@@ -37,7 +37,7 @@ const DEFAULT_CONFIG = {
 
     // Grouping
     capacity: 4,
-    minGroupPassengers: 3,
+    minGroupPassengers: 4,
     holdMaxSec: 180,
     fallbackPolicy: "cancel",
     waitCostKmPerMinute: 0.05,
