@@ -244,7 +244,7 @@ function createSimulatorConfig(overrides = {}) {
         !Number.isInteger(cfg.capacity) ||
         cfg.capacity < 3 ||
         !Number.isInteger(cfg.minGroupPassengers) ||
-        cfg.minGroupPassengers !== 3 ||
+        ![3, 4].includes(cfg.minGroupPassengers) ||
         cfg.minGroupPassengers > cfg.capacity ||
         !Number.isFinite(cfg.holdMaxSec) ||
         cfg.holdMaxSec < 0

@@ -13,6 +13,7 @@ test("creates configuration with default values", () => {
     assert.equal(cfg.seed, 42);
     assert.equal(cfg.nDrivers, 100);
     assert.equal(cfg.capacity, 4);
+    assert.equal(cfg.minGroupPassengers, 4);
     assert.equal(cfg.acceptProb, 0.8);
     assert.equal(cfg.batchAssignment, true);
     assert.equal(cfg.groupAgeWeight, 30);
