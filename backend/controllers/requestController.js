@@ -9,6 +9,7 @@ const { assertCoordinates, distanceKm } = require("../utilities/coordinates");
 const { groupCompatible } = require("../../src/grouping");
 const { toEngineRequest } = require("../services/engineAdapter");
 const { cancelRideRequest } = require("../services/assignmentService");
+const { calculateFareSummaries } = require("../services/fareService");
 const ROAD_COVERAGE = { minLat: 28.3772, maxLat: 28.8871, minLng: 76.8238, maxLng: 77.3851 };
 function inCoverage(p) {
   return p.lat >= ROAD_COVERAGE.minLat && p.lat <= ROAD_COVERAGE.maxLat &&
@@ -25,6 +26,47 @@ function scheduleEngineProcessing(req, request) {
     } catch (error) {
       console.error(`Engine request processing failed: ${error.message}`);
     }
+  });
+}
+
+async function estimateFare(req, res) {
+  const pickup = assertCoordinates(req.body.pickup?.lat, req.body.pickup?.lng);
+  const dropoff = assertCoordinates(req.body.dropoff?.lat, req.body.dropoff?.lng);
+  const passengers = Number(req.body.passengers || 1);
+  if (!Number.isInteger(passengers) || passengers < 1 || passengers > 2) {
+    return res.status(400).json({ error: "Invalid passenger count" });
+  }
+  if (req.body.promoCode != null && typeof req.body.promoCode !== "string") {
+    return res.status(400).json({ error: "Invalid promo code" });
+  }
+  const promoCode = req.body.promoCode?.trim().toUpperCase() || null;
+  if (promoCode && promoCode !== "BOOKNEW") {
+    return res.status(400).json({ error: "Invalid promo code" });
+  }
+
+  const engine = req.app.locals.engineService;
+  if (!engine?.etaProvider) {
+    return res.status(503).json({ error: "Road route estimation is unavailable" });
+  }
+  const route = engine.etaProvider.estimate(pickup, dropoff, { objective: "time" });
+  if (!route.found || !Number.isFinite(route.distanceKm) || !Number.isFinite(route.etaSec)) {
+    return res.status(422).json({ error: "No routable path found for the selected pickup and dropoff" });
+  }
+
+  const fareSummary = calculateFareSummaries([{
+    _id: "estimate",
+    passengers,
+    promoCode
+  }], route.distanceKm)[0];
+  delete fareSummary.requestId;
+
+  return res.json({
+    pickup,
+    dropoff,
+    passengers,
+    distanceKm: route.distanceKm,
+    estimatedDurationSec: route.etaSec,
+    fareSummary
   });
 }
 
@@ -290,4 +332,4 @@ async function getLive(req, res) {
       distanceTravelledKm: trip.distanceTravelledKm, totalDistanceKm: trip.totalDistanceKm } : null
   });
 }
-module.exports = { createRequest, getRequest, getMatchingStatus, cancelRequest, getGroup, getTrip, getLive };
+module.exports = { estimateFare, createRequest, getRequest, getMatchingStatus, cancelRequest, getGroup, getTrip, getLive };

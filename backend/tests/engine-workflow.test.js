@@ -72,6 +72,21 @@ test("engine routes passenger and driver API workflows through grouping, ETA, ba
     return response.body.token;
   });
 
+  const estimate = await request(app).post("/api/requests/estimate")
+    .set("Authorization", `Bearer ${passengerTokens[0]}`)
+    .send({
+      pickup: { lat: 28.6139, lng: 77.209 },
+      dropoff: { lat: 28.6139, lng: 77.225 },
+      passengers: 1,
+      promoCode: "BOOKNEW"
+    });
+  assert.equal(estimate.status, 200);
+  assert.ok(estimate.body.distanceKm > 0);
+  assert.ok(estimate.body.estimatedDurationSec > 0);
+  assert.equal(estimate.body.fareSummary.currency, "INR");
+  assert.equal(estimate.body.fareSummary.promoCode, "BOOKNEW");
+  assert.ok(estimate.body.fareSummary.totalFare > 0);
+
   const compatibleDrop = { lat: 28.6139, lng: 77.225 };
   const incompatibleDrop = { lat: 28.595, lng: 77.209 };
   const requests = [];
