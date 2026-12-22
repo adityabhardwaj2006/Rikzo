@@ -2,7 +2,7 @@ services:
   - type: web
     name: rikzo-backend
     runtime: node
-    buildCommand: npm ci --prefix backend
+    buildCommand: npm ci && npm ci --prefix backend
     startCommand: npm run backend
     healthCheckPath: /api/health
     envVars:
