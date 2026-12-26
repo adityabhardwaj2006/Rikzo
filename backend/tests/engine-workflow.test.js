@@ -452,6 +452,98 @@ test("manual dispatch offers a real driver without persisted simulation fallback
   assert.equal(inProgressStatus.body.phase, "trip_in_progress");
 });
 
+test("express direct and full-capacity requests dispatch immediately", async () => {
+  await RideRequest.updateMany({ state: "pending" }, { $set: { state: "cancelled" } });
+  await Group.updateMany(
+    { state: { $in: ["forming", "formed", "offering"] } },
+    { $set: { state: "dissolved" } }
+  );
+  await Offer.updateMany({ state: "pending" }, { $set: { state: "cancelled" } });
+  await Driver.updateMany(
+    { isSimulation: { $ne: true } },
+    { $set: { status: "offline", reservationGroupId: null } }
+  );
+
+  const engine = new EngineService({
+    registry: new DriverRegistry(),
+    simulationEnabled: false,
+    autoDispatchEnabled: true
+  });
+  const app = createApp({ engineService: engine });
+  const drivers = [];
+  for (let index = 0; index < 2; index++) {
+    const response = await request(app).post("/api/auth/register").send({
+      name: `Immediate Driver ${index}`,
+      email: `immediate-driver-${index}@example.test`,
+      password: "Immediate-Driver-123!",
+      role: "driver",
+      vehicleNumber: `IMMEDIATE-${index}`,
+      capacity: 4
+    });
+    assert.equal(response.status, 201);
+    drivers.push(response.body);
+    await request(app).put("/api/drivers/location")
+      .set("Authorization", `Bearer ${response.body.token}`)
+      .send({ lat: 28.6139, lng: 77.209 });
+    await request(app).put("/api/drivers/availability")
+      .set("Authorization", `Bearer ${response.body.token}`)
+      .send({ status: "available" });
+  }
+
+  const cases = [
+    { name: "express", passengers: 1, share: false },
+    { name: "full-capacity", passengers: 4, share: true }
+  ];
+  for (let index = 0; index < cases.length; index++) {
+    const passenger = await request(app).post("/api/auth/register").send({
+      name: `Immediate Passenger ${index}`,
+      email: `immediate-passenger-${index}@example.test`,
+      password: "Immediate-Pass-123!",
+      role: "passenger"
+    });
+    assert.equal(passenger.status, 201);
+    const startedAt = Date.now();
+    const created = await request(app).post("/api/requests")
+      .set("Authorization", `Bearer ${passenger.body.token}`)
+      .set("Idempotency-Key", `immediate-request-${index}`)
+      .send({
+        pickup: { lat: 28.6139, lng: 77.209 },
+        dropoff: { lat: 28.595, lng: 77.225 },
+        passengers: cases[index].passengers,
+        share: cases[index].share
+      });
+    assert.equal(created.status, 201);
+
+    let offer;
+    let group;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const requestDoc = await RideRequest.findById(created.body._id);
+      group = requestDoc.group ? await Group.findById(requestDoc.group) : null;
+      offer = group ? await Offer.findOne({ group: group._id, state: "pending" }) : null;
+      if (offer) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+
+    assert.ok(offer, `${cases[index].name} did not receive an offer`);
+    assert.ok(Date.now() - startedAt < 1000, `${cases[index].name} dispatch took too long`);
+    assert.equal(group.state, "claimed");
+    assert.equal(group.seatsOccupied, 4);
+
+    const matching = await request(app)
+      .get(`/api/requests/${created.body._id}/matching`)
+      .set("Authorization", `Bearer ${passenger.body.token}`);
+    assert.equal(matching.status, 200);
+    assert.equal(matching.body.phase, "driver_offer_pending");
+    assert.equal(matching.body.group.seatsOccupied, 4);
+
+    const driverOffers = await request(app)
+      .get("/api/drivers/offers")
+      .set("Authorization", `Bearer ${drivers[index].token}`);
+    assert.equal(driverOffers.status, 200);
+    assert.ok(driverOffers.body.some(item => String(item._id) === String(offer._id)));
+  }
+});
+
 test("groups three unique nearby passengers and keeps a duplicate booking separate", async () => {
   const passengers = await User.create(Array.from({ length: 3 }, (_, index) => ({
     name: `Nearby Pair Passenger ${index + 1}`,

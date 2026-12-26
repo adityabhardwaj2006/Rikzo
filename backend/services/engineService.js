@@ -146,7 +146,7 @@ class EngineService {
     };
   }
 
-  async createGroup(requests) {
+  async createGroup(requests, state = "offering") {
     if (!requests.length) return null;
     const passengerIds = requests.map(request => String(request.passenger));
     if (new Set(passengerIds).size !== passengerIds.length) return null;
@@ -171,9 +171,13 @@ class EngineService {
         if (claimed.length !== requests.length) {
           throw Object.assign(new Error("Ride request was concurrently claimed"), { statusCode: 409 });
         }
+        const seatsOccupied = claimed.length === 1 && !claimed[0].share
+          ? 4
+          : claimed.reduce((sum, request) => sum + request.passengers, 0);
         group = await Group.create([{
           requests: claimed.map(request => request._id),
-          state: "offering",
+          state,
+          seatsOccupied,
           pickup: claimed[0].pickup,
           dropoff: claimed[0].dropoff,
           route: serializeRoute(route)
@@ -323,7 +327,9 @@ class EngineService {
       realRegistry.engine.add(driver);
       realRegistry.spatialIndex.insert(driver);
     }
-    const groups = await Group.find({ state: "offering" }).sort({ createdAt: 1 }).limit(100);
+    const groups = await Group.find({
+      state: { $in: ["formed", "offering"] }
+    }).sort({ createdAt: 1 }).limit(100);
     const candidates = [];
     for (const group of groups) {
       const engineGroup = await this.persistedEngineGroup(group);
@@ -419,7 +425,11 @@ class EngineService {
     try {
       await session.withTransaction(async () => {
         const claimedGroup = await Group.findOneAndUpdate(
-          { _id: group._id, state: "offering", driver: null },
+          {
+            _id: group._id,
+            state: { $in: ["formed", "offering"] },
+            driver: null
+          },
           { $set: { state: "claimed", driver: driverId, dispatchedAt: new Date() } },
           { new: true, session }
         );
@@ -472,6 +482,22 @@ class EngineService {
       this.pendingRun = null;
     });
     return this.pendingRun;
+  }
+
+  async processImmediateRequest(request) {
+    if (!request || request.isSimulation) return [];
+    if (request.share && request.passengers !== 4) return [];
+
+    await this.seedSimulationPopulation(request);
+    let group;
+    try {
+      group = await this.createGroup([request], "formed");
+    } catch (error) {
+      if (error.statusCode !== 409) throw error;
+      return [];
+    }
+    if (!group) return [];
+    return this.dispatchOfferingGroups();
   }
 
   startScheduler(intervalMs = 3000) {

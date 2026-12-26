@@ -130,9 +130,11 @@ Body:
 }
 ```
 
-`passengers` is converted to a number and must resolve to an integer from 1 through 2; it defaults to `1`. `share` defaults to `false` and should be sent as a JSON boolean. `fallbackChoice` defaults to `"wait"`; model values are `"wait"`, `"solo"`, and `"cancel"`. `promoCode` is optional and currently accepts `BOOKNEW` (case-insensitive), which applies a 20% discount to this booking's fare. Coordinates must be numeric values in latitude `[-90, 90]` and longitude `[-180, 180]`. The request's passenger and idempotency key are scoped together.
+`passengers` is converted to a number and must resolve to an integer from 1 through 4; it defaults to `1`. `share` defaults to `false` and should be sent as a JSON boolean. `fallbackChoice` defaults to `"wait"`; model values are `"wait"`, `"solo"`, and `"cancel"`. `promoCode` is optional and currently accepts `BOOKNEW` (case-insensitive), which applies a 20% discount to this booking's fare. Coordinates must be numeric values in latitude `[-90, 90]` and longitude `[-180, 180]`. The request's passenger and idempotency key are scoped together.
 
 When request simulation is enabled, a shared ride request seeds simulation-only nearby riders and drivers to exercise matching, dispatch, and trip creation. These entities are associated with the source request and marked as simulation data. Request simulation is enabled by default only outside test and production environments; set `RIKZO_SIMULATION_ENABLED=true` to opt in elsewhere. This is separate from the isolated, in-memory location simulation endpoints in section 10. In development, automatic dispatch is enabled by default; set `RIKZO_AUTO_DISPATCH_ENABLED=false` to use the manual driver-trigger workflow, where the request waits for `POST /api/drivers/groups/form`. Test and production environments default to manual dispatch.
+
+When automatic dispatch is enabled, express requests (`share: false`) and full-capacity shared requests (`share: true`, `passengers: 4`) create a dedicated formed group and immediately dispatch to nearby drivers. The group records `seatsOccupied: 4`; a direct request occupies the full vehicle even when its passenger count is one.
 
 Success: HTTP `201` with a RideRequest document. Replaying the same key for the same passenger returns HTTP `200` with the original document, not a second ride.
 
@@ -185,7 +187,7 @@ Returns an owner-scoped summary for the rider's “finding a ride” screen. Pol
 }
 ```
 
-`phase` can be `engine_unavailable`, `awaiting_driver_dispatch`, `queued_for_matching`, `searching_for_group`, `group_formed`, `driver_offer_pending`, `driver_assigned`, `trip_in_progress`, `completed`, `cancelled`, or `expired`. The response also includes group, offer, and live trip summaries when they exist. A missing request or one owned by another passenger returns `404 {"error":"Request not found"}`.
+`phase` can be `engine_unavailable`, `awaiting_driver_dispatch`, `dispatching_driver`, `queued_for_matching`, `searching_for_group`, `group_formed`, `driver_offer_pending`, `driver_assigned`, `trip_in_progress`, `completed`, `cancelled`, or `expired`. The response also includes group, offer, and live trip summaries when they exist. A missing request or one owned by another passenger returns `404 {"error":"Request not found"}`.
 
 ### Cancel request — `POST /api/requests/:id/cancel`
 

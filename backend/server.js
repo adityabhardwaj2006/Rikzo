@@ -23,7 +23,7 @@ async function start() {
   const io = registerSockets(httpServer, registry, engineService);
   engineService.setSocketServer(io);
   engineService.startScheduler();
-  httpServer.listen(env.port, () => {
+  httpServer.listen(env.port, '0.0.0.0',() => {
     console.log(`Rikzo backend listening on port ${env.port}`);
   });
   return { app, httpServer, io, registry, engineService };

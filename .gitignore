@@ -23,3 +23,6 @@ build/
 # OS metadata
 .DS_Store
 Thumbs.db
+
+# README files (local-only documentation)
+README*.md

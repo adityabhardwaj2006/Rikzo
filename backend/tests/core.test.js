@@ -278,6 +278,31 @@ test("register and login passenger; create request with idempotency", async () =
   assert.equal(missingKey.status, 400);
 });
 
+test("ride creation accepts passenger counts from one through four", async () => {
+  const app = createApp();
+  const registered = await request(app).post("/api/auth/register").send({
+    name: "Group Size Rider",
+    email: "group-size-rider@example.com",
+    password: "Password123!",
+    role: "passenger"
+  });
+  assert.equal(registered.status, 201);
+
+  for (const passengers of [1, 2, 3, 4]) {
+    const response = await request(app).post("/api/requests")
+      .set("Authorization", `Bearer ${registered.body.token}`)
+      .set("Idempotency-Key", `group-size-${passengers}`)
+      .send({
+        pickup: { lat: 28.6139, lng: 77.2090 },
+        dropoff: { lat: 28.5355, lng: 77.3910 },
+        passengers,
+        share: false
+      });
+    assert.equal(response.status, 201);
+    assert.equal(response.body.passengers, passengers);
+  }
+});
+
 test("authentication and coordinates enforce API rules", async () => {
   const app = createApp();
   const registered = await request(app).post("/api/auth/register").send({

@@ -23,8 +23,8 @@ function getPasswordHash() {
 
 function createSimulatedRiders(request, seed, now) {
   if (!request.share) return [];
-  if (!Number.isInteger(request.passengers) || request.passengers < 1 || request.passengers > 2) {
-    throw new TypeError("A shared request must have one or two passengers");
+  if (!Number.isInteger(request.passengers) || request.passengers < 1 || request.passengers > 4) {
+    throw new TypeError("A shared request must have between one and four passengers");
   }
 
   const random = mulberry32(seed);

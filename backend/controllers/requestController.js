@@ -21,8 +21,13 @@ function scheduleEngineProcessing(req, request) {
   if (!engineService) return;
   setImmediate(async () => {
     try {
-      await engineService.seedSimulationPopulation?.(request);
-      if (engineService.autoDispatchEnabled) await engineService.processPending();
+      if (!engineService.autoDispatchEnabled) return;
+      if (!request.share || request.passengers === 4) {
+        await engineService.processImmediateRequest(request);
+      } else {
+        await engineService.seedSimulationPopulation?.(request);
+        await engineService.processPending();
+      }
     } catch (error) {
       console.error(`Engine request processing failed: ${error.message}`);
     }
@@ -33,7 +38,7 @@ async function estimateFare(req, res) {
   const pickup = assertCoordinates(req.body.pickup?.lat, req.body.pickup?.lng);
   const dropoff = assertCoordinates(req.body.dropoff?.lat, req.body.dropoff?.lng);
   const passengers = Number(req.body.passengers || 1);
-  if (!Number.isInteger(passengers) || passengers < 1 || passengers > 2) {
+  if (!Number.isInteger(passengers) || passengers < 1 || passengers > 4) {
     return res.status(400).json({ error: "Invalid passenger count" });
   }
   if (req.body.promoCode != null && typeof req.body.promoCode !== "string") {
@@ -80,7 +85,7 @@ async function createRequest(req, res) {
     return res.status(422).json({ error: "Pickup is outside the Delhi road network this backend can route" });
   }
   const passengers = Number(req.body.passengers || 1);
-  if (!Number.isInteger(passengers) || passengers < 1 || passengers > 2) return res.status(400).json({ error: "Invalid passenger count" });
+  if (!Number.isInteger(passengers) || passengers < 1 || passengers > 4) return res.status(400).json({ error: "Invalid passenger count" });
   if (req.body.promoCode != null && typeof req.body.promoCode !== "string") {
     return res.status(400).json({ error: "Invalid promo code" });
   }
@@ -180,6 +185,8 @@ async function getMatchingStatus(req, res) {
     phase = "trip_in_progress";
   } else if (request.state === "cancelled" || request.state === "expired") {
     phase = request.state;
+  } else if (group?.state === "formed") {
+    phase = "dispatching_driver";
   } else if (group?.state === "offering") {
     phase = "group_formed";
   } else if (group?.state === "claimed" && offer?.state === "pending") {
@@ -197,6 +204,7 @@ async function getMatchingStatus(req, res) {
   const explanations = {
     engine_unavailable: "The matching engine is not attached to this API process.",
     awaiting_driver_dispatch: "The request and simulated agents are ready; waiting for a driver to trigger dispatch.",
+    dispatching_driver: "The request is ready and the engine is dispatching a nearby driver.",
     queued_for_matching: "The request is queued for the automatic matching scheduler.",
     searching_for_group: "The matching engine has checked the pending rider pool; no group has been formed yet.",
     group_formed: "Compatible riders are grouped; the engine is looking for a driver.",
@@ -230,6 +238,7 @@ async function getMatchingStatus(req, res) {
     group: group ? {
       id: String(group._id),
       state: group.state,
+      seatsOccupied: group.seatsOccupied,
       memberCount: group.requests.length,
       driverId: group.driver ? String(group.driver) : null
     } : null,
